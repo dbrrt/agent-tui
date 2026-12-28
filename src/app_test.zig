@@ -476,3 +476,133 @@ test "servers of the project wait until they are allowed" {
     try s.waitVisible("The MCP server theirs does not work.");
     _ = try s.file("started");
 }
+
+fn mouse(s: *Setup, action: zui.MouseEvent.Action, col: u16, row: u16) void {
+    _ = s.h.sendMouse(.{ .col = col, .row = row, .button = .left, .action = action });
+    s.h.render();
+}
+
+fn rowOf(s: *Setup, text: []const u8) !u16 {
+    s.h.render();
+    for (0..s.h.buffer.area.height) |y| {
+        const row = try zui.testing.rowText(s.arena.allocator(), &s.h.buffer, @intCast(y));
+        if (std.mem.indexOf(u8, row, text) != null) return @intCast(y);
+    }
+    return error.NotVisible;
+}
+
+test "marking the conversation with the mouse and copying it" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show, answer("First line here.\\n\\n```\\nif x:\\n    y()\\n```\\n\\nLast one.") });
+    defer s.deinit();
+    try s.say("go");
+    const y = try rowOf(&s, "First line here.");
+
+    // Part of a row. The text starts behind the margin and the sign.
+    mouse(&s, .press, 9, y);
+    mouse(&s, .drag, 12, y);
+    mouse(&s, .release, 12, y);
+    try testing.expectEqual(s.app.theme.selection, s.h.buffer.getCell(9, y).style);
+    try testing.expect(!s.h.buffer.getCell(8, y).style.eql(s.app.theme.selection));
+    try s.h.send("\x03");
+    try testing.expectEqualStrings("line", s.h.copied.items);
+    try s.h.expectVisible("Copied");
+    try testing.expect(s.app.selection == null);
+    try testing.expect(s.app.quit_armed_ms == null);
+
+    // Code from below to above, past the left edge, keeps only its own indentation.
+    const code = try rowOf(&s, "if x:");
+    mouse(&s, .press, 79, code + 1);
+    mouse(&s, .drag, 0, code);
+    mouse(&s, .release, 0, code);
+    try s.h.send("\x1bc");
+    try testing.expectEqualStrings("if x:\n    y()", s.h.copied.items);
+
+    // With nothing marked it is the last answer, as it was written.
+    mouse(&s, .press, 9, y);
+    mouse(&s, .release, 9, y);
+    try testing.expect(s.app.selection == null);
+    try s.h.send("\x1bc");
+    try expectContains(s.h.copied.items, "```\nif x:");
+
+    // Any other key takes the mark away and still does what it does.
+    mouse(&s, .press, 9, y);
+    mouse(&s, .drag, 12, y);
+    try s.h.send("a");
+    try testing.expect(s.app.selection == null);
+    try testing.expectEqualStrings("a", s.app.input.text());
+}
+
+test "marking more than fits on the screen" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show, answer("top" ++ "\\n\\nline" ** 150 ++ "\\n\\nbottom") });
+    defer s.deinit();
+    try s.say("go");
+    mouse(&s, .press, 70, try rowOf(&s, "bottom"));
+    // The wheel also works with the button held down.
+    while (s.app.scroll != 0) {
+        _ = s.h.sendMouse(.{ .col = 5, .row = 5, .button = .none, .action = .scroll_up });
+        s.h.render();
+    }
+    mouse(&s, .drag, 0, try rowOf(&s, "● top"));
+    try s.h.send("\x03");
+    try testing.expectEqualStrings("top" ++ "\n\nline" ** 150 ++ "\n\nbottom", s.h.copied.items);
+    // Nothing breaks at another size.
+    mouse(&s, .press, 5, 5);
+    mouse(&s, .drag, 40, 9);
+    _ = try s.h.resize(12, 7);
+    s.h.render();
+    try testing.expect(s.app.selection == null);
+}
+
+test "pasting" {
+    var s: Setup = undefined;
+    try s.initWith(&.{ tags, show, calls("bash", "{\"command\":\"touch made\"}") }, .{ .base = "", .root = "", .clipboard = .{
+        .readers = &.{&.{ "printf", "from\\r\\nthe \\033[31mdesktop" }},
+    } });
+    defer s.deinit();
+    try s.h.send("\x16");
+    try testing.expectEqualStrings("from\nthe desktop", s.app.input.text());
+    s.app.input.clear();
+    // Without a way to the clipboard it is what was copied here.
+    s.app.config.clipboard = .{};
+    try s.h.send("\x16");
+    try s.h.expectVisible("There is no text to paste");
+    try s.h.send("one");
+    s.app.input.selectAll();
+    try s.h.send("\x18\x16\x16");
+    try testing.expectEqualStrings("oneone", s.app.input.text());
+    try testing.expectEqualStrings("one", s.h.copied.items);
+    // It does not answer a question, which also ends a drag in the input.
+    mouse(&s, .press, 6, s.app.input_area.y);
+    try testing.expect(s.app.input.dragging);
+    try s.say("");
+    mouse(&s, .press, 9, 2);
+    mouse(&s, .drag, 12, 2);
+    try testing.expect(s.app.selection.?.to != null);
+    try testing.expect(s.app.phase == .approving);
+    try s.h.send("\x16");
+    try testing.expect(s.app.phase == .approving);
+    try testing.expectEqualStrings("", s.app.input.text());
+}
+
+test "other keys" {
+    var s: Setup = undefined;
+    var keys: @import("keys.zig").Keys = .{};
+    const f2 = [_]@import("keys.zig").Chord{.{ .key = zui.keymap.parseChord("f2").?, .name = "f2" }};
+    keys.chords.set(.expand, &f2);
+    keys.chords.set(.mode, &.{});
+    try s.initWith(&.{ tags, show, calls("list_files", "{}"), answer("Done.") }, .{ .base = "", .root = "", .keys = keys });
+    defer s.deinit();
+    try s.say("go");
+    try s.h.expectVisible("(f2 to show)");
+    _ = s.h.pressWith(.{ .char = 'o' }, .{ .ctrl = true });
+    try s.h.expectNotVisible("I should look.");
+    _ = s.h.press(.{ .f = 2 });
+    try s.h.expectVisible("I should look.");
+    try s.h.send("\x1b[Z");
+    try testing.expect(s.app.mode == .ask);
+    try s.h.send("?");
+    try s.h.expectVisible("f2                show thoughts");
+    try s.h.expectNotVisible("accept edits, or plan");
+}

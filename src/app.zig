@@ -5,6 +5,8 @@ const std = @import("std");
 const zui = @import("zui");
 const chat_mod = @import("chat.zig");
 const clean = @import("clean.zig");
+const Clipboard = @import("clipboard.zig").Clipboard;
+const keys_mod = @import("keys.zig");
 const mcp = @import("mcp.zig");
 const ollama = @import("ollama.zig");
 const store = @import("store.zig");
@@ -36,9 +38,11 @@ pub const Config = struct {
     /// Go on with the last conversation.
     continues: bool = false,
     servers: []const mcp.Config = &.{},
-    /// What is wrong with the configuration of the servers.
+    /// What is wrong with the configuration files.
     problems: []const []const u8 = &.{},
     environ: ?*const std.process.Environ.Map = null,
+    keys: keys_mod.Keys = .{},
+    clipboard: Clipboard = .{},
 };
 
 /// An MCP server, running or not.
@@ -53,6 +57,41 @@ const Slot = struct {
 
 /// A list that takes the place of the input.
 const Picker = enum { model, conversation, server };
+
+/// What the mouse marked in the transcript.
+const Selection = struct {
+    from: Point,
+    /// Null until the mouse moves.
+    to: ?Point = null,
+    /// The button is still down.
+    dragging: bool = true,
+
+    /// A row of the whole transcript, and a column of its area.
+    const Point = struct { row: usize, column: u16 };
+
+    /// Columns up to here are for the signs before an entry.
+    const gutter = 2;
+
+    fn ordered(self: Selection) ?[2]Point {
+        const to = self.to orelse return null;
+        const swapped = to.row < self.from.row or (to.row == self.from.row and to.column < self.from.column);
+        return if (swapped) .{ to, self.from } else .{ self.from, to };
+    }
+
+    /// The marked cells of a row that is drawn at `y`, without the blanks
+    /// at its end.
+    fn columns(self: Selection, row: usize, buf: *const zui.Buffer, area: Rect, y: u16) ?[2]u16 {
+        const from, const to = self.ordered() orelse return null;
+        if (row < from.row or row > to.row) return null;
+        var start: u16 = if (row == from.row) @max(from.column, gutter) else gutter;
+        var end = if (row == to.row) @min(to.column +| 1, area.width) else area.width;
+        // Both halves of a wide character.
+        if (start < end and buf.getCell(area.x + start, y).width == 0) start -= 1;
+        if (end < area.width and buf.getCell(area.x + end, y).width == 0) end += 1;
+        while (end > start and std.mem.eql(u8, buf.getCell(area.x + end - 1, y).bytes(), " ")) end -= 1;
+        return .{ start, @max(start, end) };
+    }
+};
 
 pub const Mode = enum {
     ask,
@@ -95,21 +134,6 @@ const slash_commands = [_]SlashCommand{
     .{ .name = "/copy", .about = "Copy the last answer" },
     .{ .name = "/exit", .about = "Quit" },
 };
-
-const help_text =
-    \\enter               send, also while the model works
-    \\alt+enter, \ enter  new line
-    \\esc                 stop the model
-    \\shift+tab           ask before edits, accept edits, or plan only
-    \\ctrl+o              show thoughts and whole results
-    \\alt+t               thinking on or off
-    \\up, down            earlier messages
-    \\page up, page down  scroll, as does the wheel
-    \\ctrl+c twice        quit
-    \\shift+drag          select text, in most terminals
-    \\
-    \\/clear  /compact  /resume  /model  /think  /mcp  /init  /copy  /exit
-;
 
 const init_prompt =
     \\Look at this project and write an AGENTS.md for coding agents that work on it. Read what is there first. Say how to build, run and test it, how the code is organized, and which conventions are not obvious. Keep it under 60 lines and do not invent anything. If there is one already, improve it.
@@ -160,6 +184,13 @@ pub const App = struct {
     /// First visible row, or null to follow the end.
     scroll: ?usize = null,
     transcript_area: Rect = .{},
+    selection: ?Selection = null,
+    /// What was copied last. The terminal reads it after `update`.
+    copied: std.ArrayList(u8) = .empty,
+    /// Shown for a moment in the footer.
+    notice: []const u8 = "",
+    notice_ms: i64 = 0,
+    help_lines: []const []const u8 = &.{},
     input_area: Rect = .{},
     total_rows: usize = 0,
 
@@ -192,6 +223,7 @@ pub const App = struct {
         self.input.placeholder = "Ask for a change, or type / for commands";
         self.input.placeholder_style = Style.default.withDim();
         const arena = self.arena.allocator();
+        self.help_lines = try helpLines(arena, &config.keys);
         if (config.state.len > 0) self.folder = try store.folder(arena, config.state, config.root);
         if (config.continues) {
             try self.listConversations();
@@ -217,6 +249,7 @@ pub const App = struct {
         self.allowed.deinit(self.gpa);
         self.queued.deinit(self.gpa);
         self.sent.deinit(self.gpa);
+        self.copied.deinit(self.gpa);
         self.input.deinit();
         self.chat.deinit();
         self.list_arena.deinit();
@@ -248,13 +281,13 @@ pub const App = struct {
         if (event == .tick) self.ticks += 1;
         const cmd: Cmd = switch (event) {
             .key => |key| try self.handleKey(key),
-            .mouse => |mouse| self.handleMouse(mouse),
+            .mouse => |mouse| blk: {
+                self.handleMouse(mouse);
+                break :blk .none;
+            },
             .paste => |text| blk: {
                 if (self.phase == .approving) break :blk .none;
-                var scratch: std.heap.ArenaAllocator = .init(self.gpa);
-                defer scratch.deinit();
-                try self.input.paste(try clean.plain(scratch.allocator(), text));
-                self.inputChanged();
+                try self.insertPasted(text);
                 break :blk .none;
             },
             else => .none,
@@ -263,13 +296,46 @@ pub const App = struct {
         return cmd;
     }
 
-    fn handleMouse(self: *App, mouse: zui.MouseEvent) Cmd {
-        const height = self.transcript_area.height;
-        const last = self.total_rows -| height;
-        if (self.transcript_area.contains(mouse.position())) {
-            if (mouse.scrolled(self.scroll orelse last, last)) |to| self.scrollTo(to);
-        } else if (self.phase != .approving) _ = self.input.handleMouse(mouse, self.input_area);
-        return .none;
+    fn handleMouse(self: *App, mouse: zui.MouseEvent) void {
+        const area = self.transcript_area;
+        const last = self.total_rows -| area.height;
+        if (self.selection) |*selection| if (selection.dragging) {
+            if (mouse.isLeft(.drag)) {
+                // Past the edge there may be more to mark.
+                if (mouse.row < area.y) self.scrollBy(-1) else if (mouse.row >= area.bottom()) self.scrollBy(1);
+                const to = self.pointAt(mouse);
+                if (selection.to != null or !std.meta.eql(to, selection.from)) selection.to = to;
+                return;
+            }
+            if (mouse.button != .none) {
+                selection.dragging = false;
+                if (selection.to == null) self.selection = null;
+                if (mouse.action == .release) return;
+            }
+        };
+        const has_input = self.phase != .approving and self.picker == null;
+        // A question may take its place before the button is released.
+        if (!has_input) self.input.dragging = false;
+        // The margin next to it counts too.
+        if (!self.input.dragging and mouse.row >= area.y and mouse.row < area.bottom()) {
+            if (mouse.scrolled(self.scroll orelse last, last)) |to| return self.scrollTo(to);
+            if (!mouse.isLeft(.press)) return;
+            self.input.anchor = null;
+            self.selection = .{ .from = self.pointAt(mouse) };
+        } else if (has_input) {
+            if (mouse.action == .press) self.selection = null;
+            _ = self.input.handleMouse(mouse, self.input_area);
+        }
+    }
+
+    /// Where the mouse is in the transcript, or what is nearest to it.
+    fn pointAt(self: *const App, mouse: zui.MouseEvent) Selection.Point {
+        const area = self.transcript_area;
+        const top = self.scroll orelse self.total_rows -| area.height;
+        return .{
+            .row = @min(top + @min(mouse.row -| area.y, area.height -| 1), self.total_rows -| 1),
+            .column = @min(mouse.col -| area.x, area.width -| 1),
+        };
     }
 
     fn scrollTo(self: *App, row: usize) void {
@@ -285,18 +351,24 @@ pub const App = struct {
 
     fn handleKey(self: *App, key: Key) !Cmd {
         const page: isize = @max(self.transcript_area.height -| 2, 1);
-        if (key.is(.page_up)) {
-            self.scrollBy(-page);
-            return .none;
-        }
-        if (key.is(.page_down)) {
-            self.scrollBy(page);
-            return .none;
-        }
-        if (key.matches('c', .{ .ctrl = true })) return self.interruptOrQuit();
+        const action = self.config.keys.find(key);
+        if (action) |known| switch (known) {
+            .scroll_up => {
+                self.scrollBy(-page);
+                return .none;
+            },
+            .scroll_down => {
+                self.scrollBy(page);
+                return .none;
+            },
+            .quit => return self.interruptOrQuit(),
+            else => {},
+        };
         self.quit_armed_ms = null;
-        if (key.matches('z', .{ .ctrl = true })) return .pause;
-        if (key.matches('o', .{ .ctrl = true })) {
+        if (action == .copy) return self.copySomething();
+        self.selection = null;
+        if (action == .@"suspend") return .pause;
+        if (action == .expand) {
             self.expanded = !self.expanded;
             self.scroll = null;
             return .none;
@@ -313,19 +385,31 @@ pub const App = struct {
             if (self.help) self.help = false else if (self.isBusy()) try self.interrupt() else if (self.recalled != null) self.clearInput();
             return .none;
         }
-        if (key.code == .tab and key.mods.shift) {
-            self.mode = self.mode.next();
-            return .none;
-        }
-        if (key.matches('t', .{ .alt = true })) {
-            try self.toggleThinking();
-            return .none;
-        }
+        if (action) |known| switch (known) {
+            .mode => {
+                self.mode = self.mode.next();
+                return .none;
+            },
+            .think => {
+                try self.toggleThinking();
+                return .none;
+            },
+            .paste => {
+                try self.pasteClipboard();
+                return .none;
+            },
+            .newline => {
+                try self.insertNewline();
+                return .none;
+            },
+            // In the middle of a message it is a character like any other.
+            .help => if (!keys_mod.isText(key) or self.input.text().len == 0) {
+                self.help = !self.help;
+                return .none;
+            },
+            else => {},
+        };
         if (key.matches('d', .{ .ctrl = true }) and self.input.text().len == 0) return .quit;
-        if (key.matches('?', .{}) and self.input.text().len == 0) {
-            self.help = !self.help;
-            return .none;
-        }
 
         var matching: [slash_commands.len]SlashCommand = undefined;
         const commands = self.matchingCommands(&matching);
@@ -353,7 +437,7 @@ pub const App = struct {
         const before = self.input.text().len;
         if (try self.input.handleKey(key)) {
             if (self.input.text().len != before) self.inputChanged();
-            if (self.input.takeCopied()) |text| return .{ .copy = text };
+            if (self.input.takeCopied()) |text| return self.copy(text, "Copied");
         }
         return .none;
     }
@@ -377,9 +461,7 @@ pub const App = struct {
         const text = self.input.text();
         const escaped = self.input.cursor > 0 and text[self.input.cursor - 1] == '\\';
         if (!isPlainEnter(key) or escaped) {
-            if (escaped) _ = try self.input.handleKey(.{ .code = .backspace });
-            try self.input.paste("\n");
-            self.inputChanged();
+            try self.insertNewline();
             return .none;
         }
         const trimmed = std.mem.trim(u8, text, " \n\t");
@@ -398,6 +480,13 @@ pub const App = struct {
         self.clearInput();
         try self.submit(kept);
         return .none;
+    }
+
+    fn insertNewline(self: *App) !void {
+        const cursor = self.input.cursor;
+        if (cursor > 0 and self.input.text()[cursor - 1] == '\\') _ = try self.input.handleKey(.{ .code = .backspace });
+        try self.input.paste("\n");
+        self.inputChanged();
     }
 
     fn isOnFirstRow(self: *const App) bool {
@@ -422,10 +511,7 @@ pub const App = struct {
     }
 
     fn interruptOrQuit(self: *App) !Cmd {
-        if (self.input.selected().len > 0) {
-            _ = try self.input.handleKey(.{ .code = .{ .char = 'c' }, .mods = .{ .ctrl = true } });
-            if (self.input.takeCopied()) |text| return .{ .copy = text };
-        }
+        if (try self.copyMarked()) |cmd| return cmd;
         const time = self.now();
         if (self.quit_armed_ms) |armed| if (time - armed < 2000) return .quit;
         if (self.isBusy()) {
@@ -434,6 +520,111 @@ pub const App = struct {
             self.clearInput();
         } else self.quit_armed_ms = time;
         return .none;
+    }
+
+    // --- Clipboard ---
+
+    /// Puts text on the clipboard, both through the terminal and through the
+    /// desktop. Either may not be possible.
+    fn copy(self: *App, text: []const u8, notice: []const u8) !Cmd {
+        self.copied.clearRetainingCapacity();
+        try self.copied.appendSlice(self.gpa, text);
+        _ = self.config.clipboard.write(self.io, text);
+        self.inform(notice);
+        return .{ .copy = self.copied.items };
+    }
+
+    /// Copies what is marked in the transcript or in the input, if anything.
+    fn copyMarked(self: *App) !?Cmd {
+        if (self.selection) |selection| {
+            self.selection = null;
+            var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+            defer scratch.deinit();
+            const text = try self.markedText(scratch.allocator(), selection);
+            if (text.len > 0) return try self.copy(text, "Copied");
+        }
+        const marked = self.input.selected();
+        return if (marked.len > 0) try self.copy(marked, "Copied") else null;
+    }
+
+    /// Copies what is marked, or else the last answer.
+    fn copySomething(self: *App) !Cmd {
+        if (try self.copyMarked()) |cmd| return cmd;
+        if (self.lastAnswer()) |text| return self.copy(text, "Copied the last answer");
+        self.inform("There is nothing to copy yet");
+        return .none;
+    }
+
+    fn lastAnswer(self: *const App) ?[]const u8 {
+        var i = self.chat.entries.items.len;
+        while (i > 0) {
+            i -= 1;
+            const entry = self.chat.entries.items[i];
+            if (entry.kind == .assistant and entry.text.items.len > 0) return entry.text.items;
+        }
+        return null;
+    }
+
+    fn pasteClipboard(self: *App) !void {
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
+        // Without a way to the clipboard there is still what was copied here.
+        const text = self.config.clipboard.read(scratch.allocator(), self.io) orelse self.copied.items;
+        if (text.len == 0) return self.inform("There is no text to paste");
+        try self.insertPasted(text);
+    }
+
+    fn insertPasted(self: *App, text: []const u8) !void {
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
+        try self.input.paste(try clean.plain(scratch.allocator(), text));
+        self.inputChanged();
+    }
+
+    fn inform(self: *App, notice: []const u8) void {
+        self.notice = notice;
+        self.notice_ms = self.now();
+    }
+
+    /// The marked text as it is on the screen, without what indents all of it.
+    fn markedText(self: *App, arena: Allocator, selection: Selection) ![]const u8 {
+        const from, const to = selection.ordered() orelse return "";
+        const width = self.transcript_area.width;
+        const Line = struct { text: []const u8, start: usize };
+        var lines: std.ArrayList(Line) = .empty;
+        var indent: usize = std.math.maxInt(usize);
+        // In parts, since a buffer does not hold any number of rows.
+        const area: Rect = .init(0, 0, width, 100);
+        var buf: zui.Buffer = try .init(arena, area);
+        var top = from.row;
+        const end = @min(to.row + 1, self.total_rows);
+        while (top < end) : (top += area.height) {
+            buf.reset();
+            self.drawRows(area, top, &buf);
+            for (top..@min(end, top + area.height)) |row| {
+                const y: u16 = @intCast(row - top);
+                const start, const stop = selection.columns(row, &buf, area, y) orelse continue;
+                var text: std.ArrayList(u8) = .empty;
+                for (start..stop) |x| try text.appendSlice(arena, buf.getCell(@intCast(x), y).bytes());
+                try lines.append(arena, .{ .text = text.items, .start = start });
+                if (text.items.len == 0) continue;
+                // Unless the mark starts in the middle of the line.
+                const cut = for (@min(Selection.gutter, start)..start) |x| {
+                    if (!std.mem.eql(u8, buf.getCell(@intCast(x), y).bytes(), " ")) break true;
+                } else false;
+                if (!cut) indent = @min(indent, start + blanks(text.items));
+            }
+        }
+        var out: std.ArrayList(u8) = .empty;
+        for (lines.items, 0..) |line, i| {
+            if (i > 0) try out.append(arena, '\n');
+            try out.appendSlice(arena, line.text[@min(blanks(line.text), indent -| line.start)..]);
+        }
+        return std.mem.trim(u8, out.items, "\n");
+    }
+
+    fn blanks(text: []const u8) usize {
+        return std.mem.indexOfNone(u8, text, " ") orelse text.len;
     }
 
     // --- Commands ---
@@ -483,6 +674,7 @@ pub const App = struct {
             self.context_used = 0;
             self.bytes_since = 0;
             self.scroll = null;
+            self.selection = null;
         } else if (is(command, "/compact")) {
             if (self.chat.hasContext()) try self.compact(false) else try self.say(.note, "There is nothing to summarize yet.", .{});
         } else if (is(command, "/model")) {
@@ -512,14 +704,7 @@ pub const App = struct {
         } else if (is(command, "/init")) {
             try self.submit(init_prompt);
         } else if (is(command, "/copy")) {
-            var i = self.chat.entries.items.len;
-            while (i > 0) {
-                i -= 1;
-                const entry = self.chat.entries.items[i];
-                if (entry.kind != .assistant or entry.text.items.len == 0) continue;
-                try self.say(.note, "Copied the last answer.", .{});
-                return .{ .copy = self.chat.entries.items[i].text.items };
-            }
+            if (self.lastAnswer()) |text| return self.copy(text, "Copied the last answer");
             try self.say(.note, "There is no answer to copy yet.", .{});
         }
         return .none;
@@ -565,6 +750,7 @@ pub const App = struct {
         self.bytes_since = 0;
         self.unsaved = false;
         self.scroll = null;
+        self.selection = null;
         const arena = self.arena.allocator();
         self.conversation = try arena.dupe(u8, id);
         for (self.chat.entries.items) |entry| if (entry.kind == .user)
@@ -1097,9 +1283,10 @@ pub const App = struct {
     }
 
     fn drawTranscript(self: *App, area: Rect, buf: *zui.Buffer) void {
+        // Its rows are others at another width.
+        if (area.width != self.transcript_area.width) self.selection = null;
         self.transcript_area = area;
-        const options: transcript.Options = .{ .theme = self.theme, .expanded = self.expanded, .blink = self.ticks / 5 % 2 == 1 };
-        const welcome_rows = 6;
+        const options = self.transcriptOptions();
         var total: usize = welcome_rows;
         for (self.chat.entries.items) |*entry| total += transcript.measure(entry, area.width, options);
         self.total_rows = total;
@@ -1108,22 +1295,38 @@ pub const App = struct {
             self.scroll = null;
         };
         const top = self.scroll orelse last;
+        self.drawRows(area, top, buf);
+        if (self.selection) |selection| for (0..area.height) |i| {
+            const y = area.y + @as(u16, @intCast(i));
+            const from, const to = selection.columns(top + i, buf, area, y) orelse continue;
+            for (from..to) |x| buf.getCell(area.x + @as(u16, @intCast(x)), y).style = self.theme.selection;
+        };
+        if (self.scroll != null and area.height > 0) {
+            const label = " ↓ more below ";
+            const width = zui.text.width(label);
+            _ = buf.setString(area.right() -| width, area.bottom() - 1, label, width, self.theme.selection);
+        }
+    }
 
+    const welcome_rows = 6;
+
+    fn transcriptOptions(self: *const App) transcript.Options {
+        return .{ .theme = self.theme, .expanded = self.expanded, .expand_key = self.config.keys.name(.expand), .blink = self.ticks / 5 % 2 == 1 };
+    }
+
+    /// Draws the transcript from the row `top` on.
+    fn drawRows(self: *App, area: Rect, top: usize, buf: *zui.Buffer) void {
+        const options = self.transcriptOptions();
         if (top < welcome_rows) self.drawWelcome(area, top, buf);
         var row: usize = welcome_rows;
-        for (self.chat.entries.items) |entry| {
-            const rows = entry.measured.rows;
+        for (self.chat.entries.items) |*entry| {
+            const rows = transcript.measure(entry, area.width, options);
             defer row += rows;
             if (row + rows <= top) continue;
             if (row >= top + area.height) break;
             const y = row -| top;
             const visible: Rect = .init(area.x, area.y + @as(u16, @intCast(y)), area.width, area.height - @as(u16, @intCast(y)));
-            transcript.render(entry, visible, top -| row, buf, options);
-        }
-        if (self.scroll != null and area.height > 0) {
-            const label = " ↓ more below ";
-            const width = zui.text.width(label);
-            _ = buf.setString(area.right() -| width, area.bottom() - 1, label, width, self.theme.selection);
+            transcript.render(entry.*, visible, top -| row, buf, options);
         }
     }
 
@@ -1207,7 +1410,9 @@ pub const App = struct {
         if (transcript.measure(entry, self.transcript_area.width, .{ .expanded = self.expanded }) > self.transcript_area.height)
             _ = buf.setString(x + 1, inner.y, "↑ It is longer than the screen. Scroll up to see all of it.", inner.right() -| (x + 1), self.theme.warning);
 
-        const always = if (changes) "Yes, and accept all edits in this project (shift+tab)" else if (tool == null) "Yes, and do not ask again for this tool" else "Yes, and do not ask again for exactly this";
+        var scratch: [128]u8 = undefined;
+        const accept_all = "Yes, and accept all edits in this project";
+        const always = if (changes) withKey(&scratch, accept_all ++ " ({s})", self.config.keys.name(.mode), accept_all) else if (tool == null) "Yes, and do not ask again for this tool" else "Yes, and do not ask again for exactly this";
         const options: []const []const u8 = if (approval.repeatable) &.{ "Yes", always, "No, and say what to do instead (esc)" } else &.{ "Yes", "No, and say what to do instead (esc)" };
         for (options, 0..) |option, i| {
             if (i + 1 >= inner.height) return;
@@ -1283,7 +1488,7 @@ pub const App = struct {
         var matching: [slash_commands.len]SlashCommand = undefined;
         const commands = self.matchingCommands(&matching);
         if (commands.len > 0) return @intCast(commands.len);
-        if (self.help) return @intCast(std.mem.count(u8, help_text, "\n") + 1);
+        if (self.help) return @intCast(self.help_lines.len);
         return 1;
     }
 
@@ -1312,9 +1517,7 @@ pub const App = struct {
             return;
         }
         if (self.help) {
-            var lines = std.mem.splitScalar(u8, help_text, '\n');
-            var i: usize = 0;
-            while (lines.next()) |text| : (i += 1) {
+            for (self.help_lines, 0..) |text, i| {
                 const at = row(area, i) orelse return;
                 _ = buf.setString(at.x, at.y, text, at.width, muted);
             }
@@ -1331,16 +1534,53 @@ pub const App = struct {
         const right_x = line.right() -| right_width;
         _ = buf.setString(@max(right_x, line.x), line.y, right, line.width, if (percent >= 70) self.theme.warning else muted);
         const armed = if (self.quit_armed_ms) |armed| self.now() - armed < 2000 else false;
-        const left = if (armed) "Press ctrl+c again to quit" else switch (self.mode) {
-            .ask => "? for shortcuts",
-            .accept_edits => "⏵⏵ accept edits (shift+tab)",
-            .plan => "⏸ plan mode (shift+tab)",
+        const informed = self.notice.len > 0 and self.now() - self.notice_ms < 2000;
+        var left_scratch: [96]u8 = undefined;
+        const keys = &self.config.keys;
+        const left = if (armed)
+            std.fmt.bufPrint(&left_scratch, "Press {s} again to quit", .{keys.name(.quit)}) catch return
+        else if (informed) self.notice else switch (self.mode) {
+            .ask => withKey(&left_scratch, "{s} for shortcuts", keys.name(.help), "/help for shortcuts"),
+            .accept_edits => withKey(&left_scratch, "⏵⏵ accept edits ({s})", keys.name(.mode), "⏵⏵ accept edits"),
+            .plan => withKey(&left_scratch, "⏸ plan mode ({s})", keys.name(.mode), "⏸ plan mode"),
         };
-        _ = buf.setString(line.x, line.y, left, line.width -| (right_width + 1), if (armed) self.theme.warning else switch (self.mode) {
+        _ = buf.setString(line.x, line.y, left, line.width -| (right_width + 1), if (armed) self.theme.warning else if (informed) self.theme.success else switch (self.mode) {
             .ask => muted,
             .accept_edits => self.theme.warning,
             .plan => self.theme.accent,
         });
+    }
+
+    fn withKey(buffer: []u8, comptime fmt: []const u8, key: []const u8, comptime without: []const u8) []const u8 {
+        return if (key.len == 0) without else std.fmt.bufPrint(buffer, fmt, .{key}) catch without;
+    }
+
+    fn helpLines(arena: Allocator, keys: *const keys_mod.Keys) ![]const []const u8 {
+        const Line = struct { ?keys_mod.Action, []const u8, []const u8 };
+        var lines: std.ArrayList([]const u8) = .empty;
+        for ([_]Line{
+            .{ null, "enter", "send, also while the model works" },
+            .{ .newline, "", "new line, as does \\ before enter" },
+            .{ null, "esc", "stop the model" },
+            .{ .mode, "", "ask before edits, accept edits, or plan only" },
+            .{ .expand, "", "show thoughts and whole results" },
+            .{ .think, "", "thinking on or off" },
+            .{ null, "up, down", "earlier messages" },
+            .{ .scroll_up, "", "scroll up, as does the wheel" },
+            .{ .scroll_down, "", "scroll down" },
+            .{ null, "drag", "mark text. With shift, most terminals do it themselves" },
+            .{ .copy, "", "copy what is marked, or the last answer" },
+            .{ .paste, "", "paste" },
+            .{ .@"suspend", "", "suspend" },
+            .{ .quit, "", "copy what is marked, or stop, or quit if pressed twice" },
+        }) |line| {
+            const action, const fixed, const about = line;
+            const key = if (action) |known| keys.name(known) else fixed;
+            if (key.len > 0) try lines.append(arena, try std.fmt.allocPrint(arena, "{s:<16}  {s}", .{ key, about }));
+        }
+        try lines.append(arena, "");
+        try lines.append(arena, "/clear  /compact  /resume  /model  /think  /mcp  /init  /copy  /exit");
+        return lines.items;
     }
 };
 

@@ -72,7 +72,12 @@ just dev-remote
 | `ctrl-o` | Show thoughts and whole results |
 | `alt-t` | Thinking on or off |
 | `up`, `down` | Earlier messages |
-| `ctrl-c` twice | Quit |
+| Drag with the mouse | Mark text in the conversation or the input |
+| `alt-c` | Copy what is marked, or the last answer |
+| `ctrl-v` | Paste |
+| `ctrl-c` | Copy what is marked. Otherwise stop, or quit if pressed twice |
+
+They can be [changed](docs/keys.mdx#change-the-keys) in `~/.config/agent-tui/keys.json`.
 
 Type `/` for the commands: `/resume`, `/model`, `/think`, `/mcp`, `/compact`, `/clear`, `/init`, `/copy`, `/help` and `/exit`.
 

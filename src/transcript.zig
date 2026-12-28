@@ -17,6 +17,8 @@ pub const Options = struct {
     theme: zui.Theme = .dark,
     /// Show thoughts and whole results.
     expanded: bool = false,
+    /// The key that expands, or empty.
+    expand_key: []const u8 = "ctrl+o",
     /// Turns the sign of what is running on and off.
     blink: bool = false,
 };
@@ -105,13 +107,15 @@ fn draw(pen: *Pen, entry: Entry, options: Options) void {
             if (thinking.len > 0) {
                 pen.mark(0, "✻", dim);
                 var scratch: [96]u8 = undefined;
+                var hint_buffer: [64]u8 = undefined;
+                const hint = if (options.expanded) "" else expandHint(&hint_buffer, options);
                 const seconds = @divTrunc(entry.thinking_ms + 500, 1000);
                 const label = if (entry.thinking_ms == 0)
                     "Thinking…"
                 else if (seconds == 0)
-                    (if (options.expanded) "Thought for a moment" else "Thought for a moment (ctrl+o to show)")
+                    std.fmt.bufPrint(&scratch, "Thought for a moment{s}", .{hint}) catch unreachable
                 else
-                    std.fmt.bufPrint(&scratch, "Thought for {d}s{s}", .{ seconds, if (options.expanded) "" else " (ctrl+o to show)" }) catch unreachable;
+                    std.fmt.bufPrint(&scratch, "Thought for {d}s{s}", .{ seconds, hint }) catch unreachable;
                 _ = pen.text(2, label, dim.withItalic(), 1);
                 if (options.expanded) _ = pen.text(2, thinking, dim.withItalic(), std.math.maxInt(usize));
                 if (text.len > 0) pen.row += 1;
@@ -153,7 +157,7 @@ fn drawCall(pen: *Pen, entry: Entry, options: Options) void {
         _ = pen.text(indent, entry.subject, plain, 1);
     } else {
         pen.row += 1;
-        more(pen, pen.text(4, entry.subject, plain, if (whole) std.math.maxInt(usize) else 2));
+        more(pen, pen.text(4, entry.subject, plain, if (whole) std.math.maxInt(usize) else 2), options);
     }
 
     if (entry.diff.len > 0) {
@@ -161,7 +165,7 @@ fn drawCall(pen: *Pen, entry: Entry, options: Options) void {
         const rows = diff.rowCount();
         const shown = if (whole) rows else @min(rows, short_diff);
         pen.widget(4, diff, shown);
-        more(pen, rows - shown);
+        more(pen, rows - shown, options);
     }
 
     const result = std.mem.trimEnd(u8, entry.shown orelse entry.text.items, " \n");
@@ -183,13 +187,19 @@ fn drawCall(pen: *Pen, entry: Entry, options: Options) void {
         _ = pen.text(4, std.fmt.bufPrint(&scratch, "{d} {s}", .{ lines, if (lines == 1) "line" else "lines" }) catch unreachable, style, 1);
         return;
     }
-    more(pen, pen.text(4, result, style, if (options.expanded) std.math.maxInt(usize) else short_output));
+    more(pen, pen.text(4, result, style, if (options.expanded) std.math.maxInt(usize) else short_output), options);
 }
 
-fn more(pen: *Pen, rows: usize) void {
+fn expandHint(buffer: *[64]u8, options: Options) []const u8 {
+    if (options.expand_key.len == 0) return "";
+    return std.fmt.bufPrint(buffer, " ({s} to show)", .{options.expand_key}) catch "";
+}
+
+fn more(pen: *Pen, rows: usize, options: Options) void {
     if (rows == 0) return;
-    var scratch: [64]u8 = undefined;
-    _ = pen.text(4, std.fmt.bufPrint(&scratch, "… +{d} {s} (ctrl+o to show)", .{ rows, if (rows == 1) "row" else "rows" }) catch unreachable, dim, 1);
+    var scratch: [128]u8 = undefined;
+    var hint: [64]u8 = undefined;
+    _ = pen.text(4, std.fmt.bufPrint(&scratch, "… +{d} {s}{s}", .{ rows, if (rows == 1) "row" else "rows", expandHint(&hint, options) }) catch unreachable, dim, 1);
 }
 
 pub fn title(entry: Entry) []const u8 {

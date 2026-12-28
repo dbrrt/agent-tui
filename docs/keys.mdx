@@ -17,9 +17,51 @@ icon: keyboard
 | `up`, `down` | Earlier messages |
 | `page up`, `page down` | Scroll |
 | `ctrl-z` | Suspend, and `fg` in the shell comes back |
-| `ctrl-c` twice | Quit |
+| `alt-c`, `ctrl-shift-c` | Copy what is marked, or the last answer |
+| `ctrl-v`, `ctrl-shift-v` | Paste |
+| `ctrl-x` | Cut what is marked in the input |
+| `ctrl-c` | Copy what is marked. Otherwise stop the model or clear the input, and quit if pressed twice |
+| `ctrl-d` | Quit, when the input is empty |
 
 The mouse wheel scrolls too.
+
+## Copy and paste
+
+Drag with the mouse to mark text in the conversation or in the input, then press `ctrl-c` or `alt-c`. Past the edge of the conversation it scrolls, and the wheel works while you drag. Text from the conversation is copied as it is on the screen, so a long line that was wrapped has line breaks in it. `/copy` takes the whole last answer as the model wrote it.
+
+Copying goes through the terminal, which also works over SSH, and through the desktop with `wl-copy`, `xclip`, `xsel` or `pbcopy`. `ctrl-v` needs the matching `wl-paste`, `xclip`, `xsel` or `pbpaste`. Without them it pastes what you last copied in agent-tui, and the paste key of the terminal still works.
+
+With `shift` held down, most terminals mark text themselves.
+
+## Change the keys
+
+Put the ones you want to change in `~/.config/agent-tui/keys.json`, or below `$XDG_CONFIG_HOME`:
+
+```json
+{
+  "copy": "ctrl+y",
+  "expand": ["f2", "ctrl+o"],
+  "suspend": null
+}
+```
+
+An action takes one key, several, or `null` for none. A key that you give to one action is taken from the one that had it. Changes count from the next start, which also says what is wrong with the file.
+
+| Action | Usual keys |
+| --- | --- |
+| `copy` | `alt+c`, `ctrl+shift+c` |
+| `paste` | `ctrl+v`, `ctrl+shift+v` |
+| `newline` | `alt+enter` |
+| `mode` | `shift+tab` |
+| `expand` | `ctrl+o` |
+| `think` | `alt+t` |
+| `scroll_up` | `pageup`, `shift+pageup` |
+| `scroll_down` | `pagedown`, `shift+pagedown` |
+| `help` | `?` |
+| `suspend` | `ctrl+z` |
+| `quit` | `ctrl+c` |
+
+Keys are written with `ctrl+`, `alt+` and `shift+` before a character, `f1` to `f24`, `enter`, `tab`, `space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown` or an arrow such as `up`. By themselves, only `f1` to `f24`, `insert`, `pageup` and `pagedown` can be bound, since the others are needed for writing. Only `help` can be a character, and counts when the input is empty.
 
 ## Commands
 

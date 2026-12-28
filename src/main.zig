@@ -2,6 +2,8 @@ const std = @import("std");
 const zui = @import("zui");
 const app_mod = @import("app.zig");
 const clean = @import("clean.zig");
+const clipboard = @import("clipboard.zig");
+const keys_mod = @import("keys.zig");
 const mcp = @import("mcp.zig");
 const ollama = @import("ollama.zig");
 const App = app_mod.App;
@@ -84,9 +86,12 @@ pub fn main(init: std.process.Init) !void {
     const state = try userDir(arena, env, "XDG_STATE_HOME", ".local/state");
     var servers: std.ArrayList(mcp.Config) = .empty;
     var problems: std.ArrayList([]const u8) = .empty;
+    var keys: keys_mod.Keys = .{};
     // The user's own come first, so that a project cannot replace them.
-    if (try userDir(arena, env, "XDG_CONFIG_HOME", ".config")) |dir|
+    if (try userDir(arena, env, "XDG_CONFIG_HOME", ".config")) |dir| {
         try mcp.readConfig(arena, io, try std.fs.path.join(arena, &.{ dir, "mcp.json" }), false, &servers, &problems);
+        try keys_mod.readConfig(arena, io, try std.fs.path.join(arena, &.{ dir, "keys.json" }), &keys, &problems);
+    }
     try mcp.readConfig(arena, io, ".mcp.json", true, &servers, &problems);
     var config: app_mod.Config = .{
         .base = base,
@@ -99,6 +104,8 @@ pub fn main(init: std.process.Init) !void {
         .servers = servers.items,
         .problems = problems.items,
         .environ = env,
+        .keys = keys,
+        .clipboard = try .detect(arena, env),
     };
     for ([_][]const u8{ "AGENTS.md", "CLAUDE.md" }) |name| {
         const text = cwd.readFileAlloc(io, name, arena, .limited(1024 * 1024)) catch continue;
@@ -129,6 +136,8 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = clean;
+    _ = clipboard;
+    _ = keys_mod;
     _ = ollama;
     _ = app_mod;
     _ = mcp;
