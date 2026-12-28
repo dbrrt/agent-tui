@@ -5,9 +5,9 @@
 
 A coding agent in your terminal, for models that run on your own machine. In the spirit of Claude Code, written in Zig with [zigtui](https://github.com/dbrrt/zigtui).
 
-<img src="assets/thinking.png" alt="The model thinking about why some test cases fail, shown as it is written"/>
+<img src="assets/thinking.png" alt="The model working out a fix and deciding to run the tests first, shown as it is written"/>
 
-It works with thinking models: `ctrl-o` shows the thoughts as they come in, and `alt-t` turns thinking on or off. This is MiMo-V2.6 9B, running on a Mac mini.
+It works with thinking models: `ctrl-o` shows the thoughts as they come in, and `alt-t` turns thinking on or off. This is Bonsai 2 27B, running on a Mac mini.
 
 Nothing changes before you have seen the diff:
 
