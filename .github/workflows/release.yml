@@ -1,0 +1,95 @@
+name: Release
+
+# A tag such as v0.1.0 publishes a release. Started by hand, it only builds the archives.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check the version
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^ *\.version = "\(.*\)",$/\1/p' build.zig.zon)"
+          test -n "${version}"
+          grep -qF "const version = \"${version}\";" src/main.zig ||
+            { echo "src/main.zig does not have version ${version}" >&2; exit 1; }
+          grep -qF ".name = \"agent-tui\", .version = \"${version}\"" src/mcp.zig ||
+            { echo "src/mcp.zig does not have version ${version}" >&2; exit 1; }
+          if [ "${GITHUB_REF_TYPE}" = tag ] && [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match version ${version}" >&2
+            exit 1
+          fi
+          echo "VERSION=${version}" >> "${GITHUB_ENV}"
+
+      - name: Install Zig
+        run: |
+          set -euo pipefail
+          version=0.16.0
+          archive="zig-x86_64-linux-${version}"
+          curl -fsSL "https://ziglang.org/download/${version}/${archive}.tar.xz" | tar -xJ -C "${RUNNER_TEMP}"
+          echo "${RUNNER_TEMP}/${archive}" >> "${GITHUB_PATH}"
+
+      - run: zig build test --summary all
+
+      - name: Build the archives
+        run: |
+          set -euo pipefail
+          mkdir dist
+          for target in x86_64-linux-musl aarch64-linux-musl x86_64-macos aarch64-macos; do
+            name="agent-tui-${VERSION}-${target%-musl}"
+            zig build -Doptimize=ReleaseSafe -Dtarget="${target}" --prefix "${RUNNER_TEMP}/${target}"
+            mkdir "${RUNNER_TEMP}/${name}"
+            cp "${RUNNER_TEMP}/${target}/bin/agent-tui" README.md "${RUNNER_TEMP}/${name}/"
+            tar -czf "dist/${name}.tar.gz" -C "${RUNNER_TEMP}" "${name}"
+          done
+          cd dist
+          sha256sum -- *.tar.gz > SHA256SUMS
+
+      - name: Run the Linux build
+        run: test "$("${RUNNER_TEMP}/x86_64-linux-musl/bin/agent-tui" --version)" = "${VERSION}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          args=(--verify-tag --generate-notes --title "${GITHUB_REF_NAME}")
+          # v0.2.0-rc.1 is a prerelease
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then args+=(--prerelease); fi
+          gh release create "${GITHUB_REF_NAME}" dist/* "${args[@]}"
