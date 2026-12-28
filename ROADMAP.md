@@ -4,17 +4,23 @@ The next 50 waves of work. A wave is one pull request, or a few, that is useful 
 
 Every wave ends with tests, updated pages in `docs/`, and a line less in [Limits](docs/limits.mdx) where it removes one.
 
+## Next: 0.2.0
+
+What came after 0.1.0, which is the models of all providers in one list, a context size for each model, and the waves with a ✓. Before the release, the tests have to pass on macOS in CI.
+
+After that come 5, 8 and 4, so that nothing in the first ten fails without saying why.
+
 ## 1 to 10: Reliable everywhere
 
 | Wave | What | Done when | After |
 | --- | --- | --- | --- |
-| 1 | Fix `search` on macOS. Its `grep` takes `--exclude-dir=.?*` to mean `./src` too, so every subdirectory is skipped | "listing and searching" passes on macOS | |
-| 2 | Run the tests on macOS in CI, not only a build | A pull request cannot break either system | 1 |
-| 3 | Repeat requests that fail because of rate limits or overload, after the time the provider asks for | The status line counts down, and `esc` stops the wait | |
+| 1 | ✓ Fix `search` on macOS. Its `grep` takes `--exclude-dir=.?*` to mean `./src` too, so every subdirectory is skipped | "listing and searching" passes on macOS | |
+| 2 | ✓ Run the tests on macOS in CI, not only a build | A pull request cannot break either system | 1 |
+| 3 | ✓ Repeat requests that fail because of rate limits or overload, after the time the provider asks for | The status line counts down, and `esc` stops the wait | |
 | 4 | Recover when the connection breaks in the middle of a reply | What was written is kept, and the work can go on | 3 |
 | 5 | Make `ctrl-c` say what the next press does, also in lists and questions | The hint to quit shows wherever the key works | |
 | 6 | Test the real binary in a pseudo-terminal: keys, resize, suspend, quit | It runs in CI with both kinds of key codes | 2 |
-| 7 | Write files through a temporary file and a rename, and keep their permissions | A crash never leaves half a file | |
+| 7 | ✓ Write files through a temporary file and a rename, and keep their permissions | A crash never leaves half a file | |
 | 8 | Notice that a file has changed since the model read it | An edit based on old text is refused with a reason | |
 | 9 | Fuzz what comes from outside: replies, MCP messages, saved conversations, `keys.json` | The fuzz tests run in CI for a fixed time | 2 |
 | 10 | Split `app.zig` into input, pickers, the loop and drawing | No behavior changes, and the tests pass as they are | 6 |

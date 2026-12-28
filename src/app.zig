@@ -1919,7 +1919,15 @@ pub const App = struct {
             .compacting => |work| work.turn.pieces.load(.monotonic),
             else => 0,
         };
-        const label = switch (self.phase) {
+        const repeat_ms, const server = switch (self.phase) {
+            .replying => |turn| .{ turn.repeat_ms.load(.monotonic), turn.server.kind },
+            .compacting => |work| .{ work.turn.repeat_ms.load(.monotonic), work.turn.server.kind },
+            else => .{ 0, self.provider },
+        };
+        var label_scratch: [96]u8 = undefined;
+        const label = if (repeat_ms > 0) std.fmt.bufPrint(&label_scratch, "{s} is busy, trying again in {d}s…", .{
+            server.name(), @divTrunc(@max(repeat_ms - self.now(), 0) + 999, 1000),
+        }) catch unreachable else switch (self.phase) {
             .compacting => "Summarizing…",
             .running => "Running…",
             .replying => if (pieces == 0) "Waiting for the model…" else if (self.chat.last().?.text.items.len > 0) "Writing…" else "Thinking…",

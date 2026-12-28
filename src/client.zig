@@ -18,6 +18,12 @@ const Value = std.json.Value;
 /// One line of a reply may hold a whole file, as the argument of a call.
 const max_line = 16 * 1024 * 1024;
 
+/// How often a request is repeated if there are too many or the provider is
+/// overloaded.
+const max_repeats = 4;
+/// Nobody waits for longer than this without being asked.
+const max_wait_s = 120;
+
 const Exchange = struct {
     client: std.http.Client,
     request: std.http.Client.Request,
@@ -74,12 +80,43 @@ const Refusal = struct {
     text: []const u8,
     /// The part of the request it is about, if the provider says so.
     param: []const u8 = "",
+    /// Seconds after which to repeat it, if the provider says so.
+    wait_s: ?u32 = null,
+    /// It is about money, so it does not help to wait.
+    final: bool = false,
 };
+
+/// Seconds such as "2" or "1.5", rounded up. Null for anything else, such as
+/// a date.
+fn parseSeconds(text: []const u8) ?u32 {
+    const seconds = std.fmt.parseFloat(f64, std.mem.trim(u8, text, " ")) catch return null;
+    // Also not true if it is no number.
+    if (!(seconds >= 0 and seconds <= 1_000_000)) return null;
+    return @intFromFloat(@ceil(seconds));
+}
+
+/// What Google has in place of a header.
+fn retryDelay(reason: Value) ?u32 {
+    if (reason != .object) return null;
+    const details = reason.object.get("details") orelse return null;
+    if (details != .array) return null;
+    for (details.array.items) |detail| {
+        const delay = string(detail, "retryDelay");
+        if (std.mem.endsWith(u8, delay, "s")) return parseSeconds(delay[0 .. delay.len - 1]);
+    }
+    return null;
+}
 
 /// What the body of a refused request says.
 fn refusal(arena: Allocator, server: Server, exchange: *Exchange) Refusal {
     const name = server.kind.name();
     const status = exchange.response.head.status;
+    // The head is gone once the body is read.
+    var wait_s: ?u32 = null;
+    var headers = exchange.response.head.iterateHeaders();
+    while (headers.next()) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "retry-after")) wait_s = parseSeconds(header.value);
+    }
     const body = exchange.response.reader(&exchange.transfer).allocRemaining(arena, .limited(64 * 1024)) catch "";
     const parsed = std.json.parseFromSliceLeaky(Value, arena, body, .{}) catch .null;
     const reason: Value = if (parsed == .object) parsed.object.get("error") orelse .null else .null;
@@ -97,6 +134,8 @@ fn refusal(arena: Allocator, server: Server, exchange: *Exchange) Refusal {
     return .{
         .text = if (about_key) std.fmt.allocPrint(arena, "{s}{s} The API key can be changed in /settings.", .{ said, if (std.mem.endsWith(u8, said, ".")) "" else "." }) catch said else said,
         .param = string(reason, "param"),
+        .wait_s = wait_s orelse retryDelay(reason),
+        .final = std.mem.eql(u8, string(reason, "code"), "insufficient_quota"),
     };
 }
 
@@ -133,6 +172,9 @@ pub const Turn = struct {
     content: std.ArrayList(u8) = .empty,
     /// Roughly the tokens so far: a piece of the stream is usually one.
     pieces: std.atomic.Value(usize) = .init(0),
+    /// When the request is repeated, on the `awake` clock, or 0 if it does not
+    /// wait for that.
+    repeat_ms: std.atomic.Value(i64) = .init(0),
 
     /// Parts of the reply that are not complete yet, for its `raw` form.
     blocks: std.ArrayList(Block) = .empty,
@@ -212,19 +254,29 @@ pub const Turn = struct {
         const exchange = try arena.create(Exchange);
         const url = try std.fmt.allocPrint(arena, "{s}{s}", .{ turn.server.base, turn.server.chatPath() });
         const headers = try turn.server.headers(arena);
-        try exchange.open(turn.gpa, turn.io, url, headers, turn.body);
-        if (exchange.response.head.status != .ok) {
+        var body = turn.body;
+        var repeats: u5 = 0;
+        while (true) {
+            // Sending may change it.
+            try exchange.open(turn.gpa, turn.io, url, headers, try arena.dupe(u8, body));
+            const status = exchange.response.head.status;
+            if (status == .ok) break;
             const refused = refusal(arena, turn.server, exchange);
             exchange.close();
-            const other = if (turn.server.kind == .openai) try openai.withoutSummary(arena, turn.body, refused.param) else null;
             turn.failure = refused.text;
-            try exchange.open(turn.gpa, turn.io, url, headers, other orelse return);
-            if (exchange.response.head.status != .ok) {
-                turn.failure = refusal(arena, turn.server, exchange).text;
-                return exchange.close();
-            }
-            turn.failure = null;
+            if (turn.server.kind == .openai) if (try openai.withoutSummary(arena, body, refused.param)) |other| {
+                body = other;
+                continue;
+            };
+            if (!isPassing(status) or refused.final or repeats == max_repeats) return;
+            const seconds = refused.wait_s orelse @as(u32, 2) << repeats;
+            if (seconds > max_wait_s) return;
+            repeats += 1;
+            turn.repeat_ms.store(Io.Clock.awake.now(turn.io).toMilliseconds() + @as(i64, seconds) * 1000, .monotonic);
+            defer turn.repeat_ms.store(0, .monotonic);
+            try turn.io.sleep(.fromSeconds(seconds), .awake);
         }
+        turn.failure = null;
         defer exchange.close();
 
         const reader = exchange.response.reader(&exchange.transfer);
@@ -245,6 +297,15 @@ pub const Turn = struct {
             if (turn.server.kind.isCompatible() and try compatible.end(turn, scratch.allocator())) return;
             return error.EndOfStream;
         }
+    }
+
+    /// Whether the same request may work a little later.
+    fn isPassing(status: std.http.Status) bool {
+        return switch (@intFromEnum(status)) {
+            // The last one is how Anthropic says that it is overloaded.
+            429, 502, 503, 504, 529 => true,
+            else => false,
+        };
     }
 
     /// Returns whether that was the last line of the reply.
@@ -543,6 +604,37 @@ test "failures say what is wrong" {
         errdefer std.debug.print("got: {?s}\n", .{turn.failure});
         try testing.expect(std.mem.indexOf(u8, turn.failure.?, expected) != null);
     }
+}
+
+test "a request is repeated when the provider is busy" {
+    const busy = "429 Too Many Requests\r\nRetry-After: 0";
+    const done: FakeServer.Reply = .{ .body = "{\"message\":{\"content\":\"a\"},\"done\":true}\n" };
+    const google_busy: FakeServer.Reply = .{ .status = "503 Service Unavailable", .body = "{\"error\":{\"message\":\"Later.\",\"details\":[{\"x\":1},{\"retryDelay\":\"0s\"}]}}" };
+    const refused: FakeServer.Reply = .{ .status = busy, .body = "{\"error\":\"Slow down.\"}" };
+    for ([_]struct { replies: []const FakeServer.Reply, failure: ?[]const u8 = null, requests: usize }{
+        .{ .replies = &.{ refused, google_busy, done }, .requests = 3 },
+        .{ .replies = &([_]FakeServer.Reply{refused} ** 6), .failure = "Ollama: Slow down.", .requests = 5 },
+        // These do not get better by waiting, or not soon.
+        .{ .replies = &.{.{ .status = busy, .body = "{\"error\":{\"message\":\"No money.\",\"code\":\"insufficient_quota\"}}" }}, .failure = "Ollama: No money.", .requests = 1 },
+        .{ .replies = &.{.{ .status = "429 Too Many Requests\r\nretry-after: 3600", .body = "{\"error\":\"Tomorrow.\"}" }}, .failure = "Ollama: Tomorrow.", .requests = 1 },
+        .{ .replies = &.{.{ .status = "400 Bad Request\r\nretry-after: 0", .body = "{\"error\":\"Wrong.\"}" }}, .failure = "Ollama: Wrong.", .requests = 1 },
+    }) |case| {
+        var server: FakeServer = undefined;
+        try server.start(case.replies);
+        defer server.stop();
+        const turn: *Turn = try .start(testing.allocator, testing.io, .{ .base = server.base }, "{\"a\":1}", "");
+        defer turn.destroy();
+        try waitFor(turn);
+        if (case.failure) |failure| try testing.expectEqualStrings(failure, turn.failure.?) else try testing.expectEqual(null, turn.failure);
+        try testing.expectEqual(case.requests, server.requests.items.len);
+        for (server.requests.items) |request| try testing.expect(std.mem.endsWith(u8, request, "{\"a\":1}"));
+    }
+}
+
+test "seconds to wait" {
+    for ([_]struct { []const u8, ?u32 }{
+        .{ "2", 2 }, .{ " 1.2 ", 2 }, .{ "0", 0 }, .{ "-1", null }, .{ "nan", null }, .{ "inf", null }, .{ "", null }, .{ "Wed, 21 Oct 2026 07:28:00 GMT", null },
+    }) |case| try testing.expectEqual(case[1], parseSeconds(case[0]));
 }
 
 test "a server that is not there" {

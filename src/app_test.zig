@@ -298,6 +298,24 @@ test "escape stops a reply, and what was queued comes back" {
     try testing.expectEqualStrings("and then", s.app.input.text());
 }
 
+test "a busy provider is asked again, and escape stops the wait" {
+    var s: Setup = undefined;
+    const busy: FakeServer.Reply = .{ .status = "429 Too Many Requests\r\nretry-after: 1", .body = "{\"error\":\"Slow down.\"}" };
+    const later: FakeServer.Reply = .{ .status = "429 Too Many Requests\r\nretry-after: 60", .body = "{\"error\":\"Slow down.\"}" };
+    try s.init(&.{ tags, show, busy, answer("Here."), later });
+    defer s.deinit();
+    try s.h.send("go\r");
+    try s.waitVisible("Ollama is busy, trying again in 1s…");
+    try s.settle();
+    try s.h.expectVisible("● Here.");
+    try s.h.expectNotVisible("Slow down.");
+    try s.h.send("again\r");
+    try s.waitVisible("trying again in 60s…");
+    _ = s.h.press(.escape);
+    try testing.expect(!s.app.isBusy());
+    try s.h.expectVisible("Interrupted.");
+}
+
 test "a queued message is sent after the answer" {
     var s: Setup = undefined;
     try s.init(&.{ tags, show, answer("First."), answer("Second.") });
