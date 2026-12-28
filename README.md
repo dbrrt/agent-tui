@@ -5,25 +5,20 @@
 
 A coding agent in your terminal, for models that run on your own machine. In the spirit of Claude Code, written in Zig with [zigtui](https://github.com/dbrrt/zigtui).
 
-```
- > Write a hello script
+<img src="assets/thinking.png" alt="The model thinking about why some test cases fail, shown as it is written"/>
 
- ✻ Thought for 1s (ctrl+o to show)
+It works with thinking models: `ctrl-o` shows the thoughts as they come in, and `alt-t` turns thinking on or off. This is MiMo-V2.6 9B, running on a Mac mini.
 
- ● Write hello.py
-     @@ -0,0 +1,4 @@
-       1 +def greet(name):
-       2 +    return f"Hello {name}"
-       3 +
-       4 +print(greet("Zig"))
+Nothing changes before you have seen the diff:
 
- ╭──────────────────────────────────────────────────────────────────╮
- │ Make this change?                                                │
- │ ❯ 1. Yes                                                         │
- │   2. Yes, and accept all edits in this project (shift+tab)       │
- │   3. No, and say what to do instead (esc)                        │
- ╰──────────────────────────────────────────────────────────────────╯
-```
+<img src="assets/edit.png" alt="A diff, and the question whether to make this change"/>
+
+<details>
+<summary>The answer, after running the tests</summary>
+
+<img src="assets/answer.png" alt="The tests pass, and the model explains the three problems it fixed"/>
+
+</details>
 
 ## Install
 
