@@ -6,23 +6,26 @@ const clipboard = @import("clipboard.zig");
 const keys_mod = @import("keys.zig");
 const mcp = @import("mcp.zig");
 const ollama = @import("ollama.zig");
+const settings_mod = @import("settings.zig");
 const App = app_mod.App;
 
 const usage =
     \\Usage: agent-tui [--continue] [--model <name>] [--host <address>] [--context <tokens>]
     \\
-    \\A coding agent in your terminal, for models that run in Ollama. It works on
-    \\the current directory.
+    \\A coding agent in your terminal, for models that run in Ollama or at
+    \\Anthropic, OpenAI or Google. It works on the current directory. Type
+    \\/settings to choose the provider and set an API key.
     \\
     \\  -h, --help            Show this help
     \\  --version             Show the version
     \\  -c, --continue        Go on with the last conversation in this directory
-    \\  -m, --model <name>    The model, or $AGENT_TUI_MODEL. Otherwise the first
-    \\                        one that Ollama lists
-    \\  --host <address>      Where Ollama is, or $OLLAMA_HOST. Otherwise
-    \\                        127.0.0.1:11434
-    \\  --context <tokens>    Size of the context, 32768 by default. More needs
-    \\                        more memory
+    \\  -m, --model <name>    The model. Otherwise the one you chose last, or for
+    \\                        Ollama $AGENT_TUI_MODEL or the first in its list
+    \\  --host <address>      Use Ollama, at this address. Without it, Ollama is
+    \\                        at $OLLAMA_HOST or 127.0.0.1:11434
+    \\  --context <tokens>    Size of the context. By default 32768 for Ollama,
+    \\                        where more needs more memory, and at most 200000
+    \\                        for the others
     \\
 ;
 
@@ -48,8 +51,9 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
 
     var host = env.get("OLLAMA_HOST") orelse "";
-    var model = env.get("AGENT_TUI_MODEL") orelse "";
-    var context: usize = 32 * 1024;
+    var model: []const u8 = "";
+    var context: ?usize = null;
+    var wants_ollama = false;
     var continues = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -71,9 +75,11 @@ pub fn main(init: std.process.Init) !void {
         if (i == args.len) fail("{s} needs a value", .{arg});
         if (is(arg, "--host")) {
             host = args[i];
+            wants_ollama = true;
         } else if (is(arg, "--context")) {
-            context = std.fmt.parseInt(usize, args[i], 10) catch 0;
-            if (context < 4096 or context > 16 * 1024 * 1024) fail("--context needs a number of at least 4096", .{});
+            const tokens = std.fmt.parseInt(usize, args[i], 10) catch 0;
+            context = tokens;
+            if (tokens < 4096 or tokens > 16 * 1024 * 1024) fail("--context needs a number of at least 4096", .{});
         } else model = args[i];
     }
     if (host.len == 0) host = "127.0.0.1";
@@ -87,16 +93,28 @@ pub fn main(init: std.process.Init) !void {
     var servers: std.ArrayList(mcp.Config) = .empty;
     var problems: std.ArrayList([]const u8) = .empty;
     var keys: keys_mod.Keys = .{};
+    var settings: settings_mod.Settings = .{};
+    var settings_file: []const u8 = "";
     // The user's own come first, so that a project cannot replace them.
     if (try userDir(arena, env, "XDG_CONFIG_HOME", ".config")) |dir| {
         try mcp.readConfig(arena, io, try std.fs.path.join(arena, &.{ dir, "mcp.json" }), false, &servers, &problems);
         try keys_mod.readConfig(arena, io, try std.fs.path.join(arena, &.{ dir, "keys.json" }), &keys, &problems);
+        const path = try std.fs.path.join(arena, &.{ dir, "settings.json" });
+        if (settings_mod.load(arena, io, path)) |loaded| {
+            settings = loaded;
+            settings_file = path;
+        } else |err| try problems.append(arena, try std.fmt.allocPrint(arena, "Cannot read {s} ({t}). It is left as it is, and what you set is not saved.", .{ path, err }));
     }
     try mcp.readConfig(arena, io, ".mcp.json", true, &servers, &problems);
+    if (wants_ollama) settings.provider = .ollama;
+    if (model.len == 0 and settings.provider == .ollama) model = env.get("AGENT_TUI_MODEL") orelse "";
     var config: app_mod.Config = .{
         .base = base,
+        .settings = settings,
+        .settings_file = settings_file,
         .model = model,
-        .context = context,
+        .context = context orelse 32 * 1024,
+        .context_given = context != null,
         .root = root,
         .folder = if (in_home) try std.fmt.allocPrint(arena, "~{s}", .{root[home.len..]}) else root,
         .state = state orelse "",
@@ -110,7 +128,7 @@ pub fn main(init: std.process.Init) !void {
     for ([_][]const u8{ "AGENTS.md", "CLAUDE.md" }) |name| {
         const text = cwd.readFileAlloc(io, name, arena, .limited(1024 * 1024)) catch continue;
         // A quarter of the context at most.
-        config.instructions = try clean.clipped(arena, try clean.plain(arena, text), context);
+        config.instructions = try clean.clipped(arena, try clean.plain(arena, text), config.context);
         config.instructions_file = name;
         break;
     }
@@ -141,6 +159,9 @@ test {
     _ = ollama;
     _ = app_mod;
     _ = mcp;
+    _ = settings_mod;
+    _ = @import("client.zig");
+    _ = @import("provider.zig");
     _ = @import("chat.zig");
     _ = @import("store.zig");
     _ = @import("tools.zig");

@@ -13,6 +13,8 @@ pub const Call = struct {
     name: []const u8,
     /// A JSON object.
     args: []const u8,
+    /// What a hosted provider calls it by, or empty.
+    id: []const u8 = "",
 
     pub fn tool(self: Call) ?Tool {
         return std.meta.stringToEnum(Tool, self.name);

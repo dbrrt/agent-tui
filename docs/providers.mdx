@@ -1,0 +1,49 @@
+---
+title: Providers
+description: Use Claude, GPT or Gemini with an API key instead of Ollama.
+icon: cloud
+---
+
+Type `/settings` to choose who runs the model:
+
+| Provider | Models | API key |
+| --- | --- | --- |
+| Ollama | Those on your machine | None |
+| Anthropic | Claude | [platform.claude.com](https://platform.claude.com/settings/keys) |
+| OpenAI | GPT | [platform.openai.com](https://platform.openai.com/api-keys) |
+| Google | Gemini | [aistudio.google.com](https://aistudio.google.com/apikey) |
+
+`enter` uses a provider, and asks for an API key if it has none. The key is checked, and then you choose a model. If it does not work, the provider you had stays in use. `/model` changes the model later.
+
+`e` enters another key. `d`, pressed twice, removes it.
+
+The provider and its model are used again at the next start. `--host` uses Ollama for once.
+
+<Warning>
+  With a provider other than Ollama, your messages and everything the model reads, including files and the output of commands, go to that company. You pay for each request.
+</Warning>
+
+## Where the keys are
+
+In `~/.config/agent-tui/settings.json`, or below `$XDG_CONFIG_HOME`. The file is plain text that only you can read:
+
+```json
+{
+  "provider": "anthropic",
+  "providers": {
+    "anthropic": { "api_key": "...", "model": "..." }
+  }
+}
+```
+
+A key is only sent to its own provider.
+
+## Thinking
+
+Most of these models always think, so `alt-t` has no effect on them. Some Claude models can stop. What `ctrl-o` shows is a summary that the provider makes. OpenAI only gives it to verified organizations.
+
+Claude models that only have the older kind of thinking, such as Claude Haiku 4.5, work without it.
+
+## Context
+
+The conversation may take what the model allows, but at most 200000 tokens, since every request sends all of it. `--context` sets another limit.

@@ -4,7 +4,8 @@ description: What agent-tui does not do yet.
 icon: triangle-alert
 ---
 
-- Only Ollama's own API is supported.
+- Only Ollama, Anthropic, OpenAI and Google are supported, see [Providers](/providers).
+- A request that a provider refuses because of its limits is not repeated by itself. Send a message to go on.
 - MCP servers behind a URL do not work, nor does anything of MCP other than tools.
 - There are no subagents, and tools run one call at a time.
 - There is no sandbox. [Permissions](/permissions) says what needs your answer.

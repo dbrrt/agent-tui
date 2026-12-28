@@ -3,7 +3,7 @@ const zui = @import("zui");
 const app_mod = @import("app.zig");
 const mcp = @import("mcp.zig");
 const App = app_mod.App;
-const FakeServer = @import("ollama.zig").FakeServer;
+const FakeServer = @import("client.zig").FakeServer;
 const testing = std.testing;
 const Harness = zui.testing.Harness(App);
 
@@ -39,6 +39,8 @@ const Setup = struct {
         var full = config;
         full.base = self.server.base;
         full.root = root;
+        full.addresses = .initFill(self.server.base);
+        if (config.settings_file.len > 0) full.settings_file = try std.fs.path.join(self.arena.allocator(), &.{ root, config.settings_file });
         full.folder = "~/project";
         if (config.state.len > 0) full.state = try std.fs.path.join(self.arena.allocator(), &.{ root, config.state });
         self.app = try .init(testing.allocator, testing.io, full);
@@ -605,4 +607,268 @@ test "other keys" {
     try s.h.send("?");
     try s.h.expectVisible("f2                show thoughts");
     try s.h.expectNotVisible("accept edits, or plan");
+}
+
+fn events(comptime lines: []const []const u8) FakeServer.Reply {
+    comptime var body: []const u8 = "";
+    inline for (lines) |line| body = body ++ "event: x\ndata: " ++ line ++ "\n\n";
+    return .{ .body = body };
+}
+
+const claude_models: FakeServer.Reply = .{ .body =
+    \\{"data":[{"id":"claude-new","max_input_tokens":1000000,"max_tokens":128000,"capabilities":{"thinking":{"supported":true,"types":{"adaptive":{"supported":true},"disabled":{"supported":false}}}}},{"id":"claude-old","max_input_tokens":200000,"max_tokens":8000,"capabilities":null}],"has_more":false}
+};
+
+const claude_answer = events(&.{
+    \\{"type":"message_start","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":100}}}
+    ,
+    \\{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+    ,
+    \\{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"All good."}}
+    ,
+    \\{"type":"content_block_stop","index":0}
+    ,
+    \\{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}
+    ,
+    \\{"type":"message_stop"}
+});
+
+const claude_call = events(&.{
+    \\{"type":"message_start","message":{"usage":{"input_tokens":10}}}
+    ,
+    \\{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+    ,
+    \\{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"I should look."}}
+    ,
+    \\{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"SIGNED"}}
+    ,
+    \\{"type":"content_block_stop","index":0}
+    ,
+    \\{"type":"ping"}
+    ,
+    \\{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}}
+    ,
+    \\{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\": \"a"}}
+    ,
+    \\{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":".txt\"}"}}
+    ,
+    \\{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}
+    ,
+    \\{"type":"message_stop"}
+});
+
+/// An account to start with, without going through the settings.
+fn using(comptime kind: @import("provider.zig").Kind, comptime model: []const u8) app_mod.Config {
+    var config: app_mod.Config = .{ .base = "", .root = "" };
+    config.settings.provider = kind;
+    config.settings.accounts.set(kind, .{ .key = "sk-secret", .model = model });
+    return config;
+}
+
+test "an API key is checked, saved and used" {
+    var s: Setup = undefined;
+    const refused: FakeServer.Reply = .{ .status = "401 Unauthorized", .body = "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}" };
+    try s.initWith(&.{
+        tags,
+        show,
+        refused,
+        claude_models,
+        claude_models,
+        claude_answer,
+        claude_models,
+        tags,
+        show,
+    }, .{ .base = "", .root = "", .settings_file = "settings.json" });
+    defer s.deinit();
+    try s.h.send("/settings\r");
+    try s.h.expectVisible("❯ Ollama");
+    try s.h.expectVisible("needs an API key");
+    _ = s.h.press(.down);
+    try s.h.send("\r");
+    try s.h.expectVisible("API key for Anthropic");
+    try s.h.expectVisible("https://platform.claude.com/settings/keys");
+
+    // One that is refused is not kept, and Ollama stays in use.
+    try s.h.send("wrong\r");
+    try s.settle();
+    try s.h.expectVisible("Anthropic: invalid x-api-key. The API key");
+    try s.h.expectVisible("API key for Anthropic");
+    try s.h.expectNotVisible("wrong");
+    try testing.expectEqual(.ollama, s.app.provider);
+    try testing.expectError(error.FileNotFound, s.file("settings.json"));
+
+    try s.h.send("\x15");
+    _ = s.h.paste("sk-secret\n");
+    try s.h.expectNotVisible("sk-secret");
+    try s.h.send("\r");
+    try s.settle();
+    try s.h.expectVisible("❯ claude-new ✓");
+    try expectContains(s.lastRequest(), "x-api-key: sk-secret\r\n");
+    _ = s.h.press(.down);
+    try s.h.send("\r");
+    try s.settle();
+    try s.h.expectVisible("claude-old at Anthropic");
+    try expectContains(try s.file("settings.json"), "\"api_key\": \"sk-secret\"");
+    try expectContains(try s.file("settings.json"), "\"model\": \"claude-old\"");
+    try s.say("fine?");
+    try s.h.expectVisible("● All good.");
+    try expectContains(s.lastRequest(), "x-api-key: sk-secret\r\n");
+    try expectContains(s.lastRequest(), "\"model\":\"claude-old\",\"max_tokens\":8000");
+    try testing.expectEqual(112, s.app.context_used);
+
+    // The next start finds it in the file.
+    const settings = @import("settings.zig");
+    s.app.config.settings = try settings.load(s.arena.allocator(), testing.io, s.app.config.settings_file);
+    s.app.config.model = "";
+    try s.restart(false);
+    try s.h.expectVisible("claude-old at Anthropic");
+
+    // Removing it takes two keys, and goes back to Ollama.
+    try s.h.send("/settings\r");
+    try s.h.expectVisible("❯ Anthropic (Claude)    ✓ in use");
+    try s.h.send("d");
+    try s.h.expectVisible("press d again");
+    try s.h.send("d");
+    try s.settle();
+    try testing.expectEqual(.ollama, s.app.provider);
+    try testing.expect(std.mem.indexOf(u8, try s.file("settings.json"), "sk-secret") == null);
+    _ = s.h.press(.escape);
+    try s.h.expectVisible("tiny at http://127.0.0.1");
+}
+
+test "leaving the settings stops the check" {
+    var s: Setup = undefined;
+    try s.initWith(&.{ tags, show, .{ .body = "", .hang = true } }, .{ .base = "", .root = "", .settings_file = "settings.json" });
+    defer s.deinit();
+    try s.h.send("/settings\r");
+    _ = s.h.press(.down);
+    try s.h.send("\rsk-secret\r");
+    try s.h.expectVisible("Checking the key…");
+    _ = s.h.press(.escape);
+    try testing.expectEqual(null, s.app.lookup);
+    try s.h.expectVisible("❯ Anthropic");
+    _ = s.h.press(.escape);
+    try s.h.expectVisible("tiny at http");
+    try testing.expectError(error.FileNotFound, s.file("settings.json"));
+}
+
+test "Anthropic gets its thoughts back, unless the instructions changed" {
+    var s: Setup = undefined;
+    try s.initWith(&.{ claude_models, claude_call, claude_answer, claude_answer }, using(.anthropic, "claude-new"));
+    defer s.deinit();
+    try s.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "one\n" });
+    try s.say("read it");
+    try s.h.expectVisible("● Read a.txt");
+    try s.h.expectVisible("● All good.");
+    try expectContains(s.lastRequest(), "\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"}");
+    try expectContains(s.lastRequest(), "\"name\":\"read_file\",\"description\":\"Read a text file.");
+    try expectContains(s.lastRequest(), "\"input_schema\":{\"type\":\"object\"");
+    try expectContains(s.lastRequest(),
+        \\{"role":"assistant","content":[{"type":"thinking","thinking":"I should look.","signature":"SIGNED"},{"type":"tool_use","id":"toolu_1","name":"read_file","input":{"path": "a.txt"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"1\tone\n","is_error":false}]}
+    );
+    // Plan mode has other instructions and tools.
+    try s.h.send("\x1b[Z\x1b[Z");
+    try s.say("and now?");
+    try testing.expect(std.mem.indexOf(u8, s.lastRequest(), "SIGNED") == null);
+    try expectContains(s.lastRequest(), "{\"type\":\"tool_use\",\"id\":\"call_2\"");
+    try expectContains(s.lastRequest(), "\"tool_use_id\":\"call_2\"");
+    try s.say("/think");
+    try s.h.expectVisible("This model always thinks.");
+}
+
+test "OpenAI" {
+    var s: Setup = undefined;
+    const models: FakeServer.Reply = .{ .body = "{\"data\":[{\"id\":\"gpt-5\",\"created\":1},{\"id\":\"gpt-6\",\"created\":2},{\"id\":\"gpt-image-3\",\"created\":3}]}" };
+    const unverified: FakeServer.Reply = .{ .status = "400 Bad Request", .body = "{\"error\":{\"message\":\"Verify first.\",\"param\":\"reasoning.summary\"}}" };
+    const call = events(&.{
+        \\{"type":"response.created","response":{"error":null,"usage":null,"incomplete_details":null}}
+        ,
+        \\{"type":"response.reasoning_summary_text.delta","summary_index":0,"delta":"I should look."}
+        ,
+        \\{"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"SEALED"}}
+        ,
+        \\{"type":"response.function_call_arguments.delta","delta":"{}"}
+        ,
+        \\{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","call_id":"call_x","name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}
+        ,
+        \\{"type":"response.completed","response":{"usage":{"input_tokens":50,"output_tokens":5}}}
+    });
+    const done = events(&.{
+        \\{"type":"response.output_text.delta","delta":"All good."}
+        ,
+        \\{"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"All good."}]}}
+        ,
+        \\{"type":"response.completed","response":{"usage":{"input_tokens":60,"output_tokens":6}}}
+    });
+    try s.initWith(&.{ models, call, unverified, done }, using(.openai, ""));
+    defer s.deinit();
+    try s.h.expectVisible("gpt-6 at OpenAI");
+    try testing.expectEqual(2, s.app.models.len);
+    try s.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "one\n" });
+    try s.say("read it");
+    try s.h.expectVisible("● All good.");
+    const asked = s.server.requests.items[2];
+    try expectContains(asked, "authorization: Bearer sk-secret\r\n");
+    try expectContains(asked, "{\"reasoning\":{\"summary\":\"auto\"},\"model\":\"gpt-6\",\"stream\":true,\"store\":false");
+    try expectContains(asked,
+        \\{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"SEALED"},{"type":"function_call","id":"fc_1","call_id":"call_x","name":"read_file","arguments":"{\"path\":\"a.txt\"}"},{"type":"function_call_output","call_id":"call_x","output":"1\tone\n"}]
+    );
+    // An account that may not see thoughts still gets an answer.
+    try expectContains(s.lastRequest(), "\r\n\r\n{\"model\":\"gpt-6\"");
+    try testing.expectEqual(66, s.app.context_used);
+}
+
+test "Google" {
+    var s: Setup = undefined;
+    const models: FakeServer.Reply = .{ .body =
+        \\{"models":[{"name":"models/gemini-3","inputTokenLimit":1000000,"thinking":true,"supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-3-image","supportedGenerationMethods":["generateContent"]},{"name":"models/embed","supportedGenerationMethods":["embedContent"]}]}
+    };
+    const call = events(&.{
+        \\{"interaction":{"id":"","status":"in_progress"},"event_type":"interaction.created"}
+        ,
+        \\{"index":0,"step":{"signature":"","summary":[{"text":"I should","type":"text"}],"type":"thought"},"event_type":"step.start"}
+        ,
+        \\{"index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":" look."}},"event_type":"step.delta"}
+        ,
+        \\{"index":0,"delta":{"signature":"SIGNED","type":"thought_signature"},"event_type":"step.delta"}
+        ,
+        \\{"index":1,"step":{"type":"function_call","id":"f1","name":"read_file","arguments":{}},"event_type":"step.start"}
+        ,
+        \\{"index":1,"delta":{"type":"arguments_delta","arguments":"{\"path\":\"a.txt\"}"},"event_type":"step.delta"}
+        ,
+        \\{"interaction":{"status":"requires_action","usage":{"total_input_tokens":40,"total_output_tokens":4,"total_thought_tokens":3}},"event_type":"interaction.completed"}
+        ,
+        "[DONE]",
+    });
+    const done = events(&.{
+        \\{"index":0,"step":{"content":[{"text":"All","type":"text"}],"type":"model_output"},"event_type":"step.start"}
+        ,
+        \\{"index":0,"delta":{"text":" good.","type":"text"},"event_type":"step.delta"}
+        ,
+        \\{"interaction":{"status":"completed","usage":{"total_input_tokens":60,"total_output_tokens":6}},"event_type":"interaction.completed"}
+    });
+    try s.initWith(&.{ models, call, done }, using(.google, ""));
+    defer s.deinit();
+    try s.h.expectVisible("gemini-3 at Google");
+    try testing.expectEqual(1, s.app.models.len);
+    try s.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "one\n" });
+    try s.say("read it");
+    try s.h.expectVisible("● All good.");
+    try expectContains(s.lastRequest(), "x-goog-api-key: sk-secret\r\n");
+    try expectContains(s.lastRequest(),
+        \\{"type":"thought","signature":"SIGNED","summary":[{"type":"text","text":"I should look."}]},{"type":"function_call","id":"f1","name":"read_file","arguments":{"path":"a.txt"}},{"type":"function_result","name":"read_file","call_id":"f1","result":[{"type":"text","text":"1\tone\n"}]}]
+    );
+}
+
+test "a hosted conversation is summarized without its calls" {
+    var s: Setup = undefined;
+    try s.initWith(&.{ claude_models, claude_call, claude_answer, claude_answer }, using(.anthropic, "claude-new"));
+    defer s.deinit();
+    try s.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "one\n" });
+    try s.say("read it");
+    try s.say("/compact");
+    try s.h.expectVisible("with a summary");
+    try testing.expect(std.mem.indexOf(u8, s.lastRequest(), "tool_use") == null);
+    try testing.expect(std.mem.indexOf(u8, s.lastRequest(), "SIGNED") == null);
+    try expectContains(s.lastRequest(), "[Called read_file with {");
 }

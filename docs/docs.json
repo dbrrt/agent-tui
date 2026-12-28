@@ -1,7 +1,7 @@
 {
-  "$schema": "https://mintlify.com/docs.json",
+  "$schema": "https://dbrrt.github.io/openmint/docs.json",
   "name": "agent-tui",
-  "description": "A coding agent in your terminal, for models that run on your own machine.",
+  "description": "A coding agent in your terminal, for models that run on your own machine or at Anthropic, OpenAI or Google.",
   "theme": "linden",
   "version": 2,
   "colors": {
@@ -32,7 +32,7 @@
       {
         "group": "Guide",
         "icon": "book-open",
-        "pages": ["permissions", "instructions", "conversations", "mcp", "remote"]
+        "pages": ["providers", "permissions", "instructions", "conversations", "mcp", "remote"]
       },
       {
         "group": "Reference",

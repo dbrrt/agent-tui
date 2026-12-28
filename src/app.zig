@@ -8,7 +8,9 @@ const clean = @import("clean.zig");
 const Clipboard = @import("clipboard.zig").Clipboard;
 const keys_mod = @import("keys.zig");
 const mcp = @import("mcp.zig");
-const ollama = @import("ollama.zig");
+const client = @import("client.zig");
+const provider = @import("provider.zig");
+const settings_mod = @import("settings.zig");
 const store = @import("store.zig");
 const tools = @import("tools.zig");
 const transcript = @import("transcript.zig");
@@ -22,10 +24,19 @@ const Rect = zui.Rect;
 const Style = zui.Style;
 
 pub const Config = struct {
+    /// Where Ollama is.
     base: []const u8,
+    /// Where the other providers are.
+    addresses: provider.Addresses = provider.addresses,
+    settings: settings_mod.Settings = .{},
+    /// Where the settings are kept. Empty to keep them only until the end.
+    settings_file: []const u8 = "",
     /// Empty for the first model that the server lists.
     model: []const u8 = "",
+    /// The size of Ollama's context. For the others it is a limit, if the
+    /// user asked for it.
     context: usize = 32 * 1024,
+    context_given: bool = false,
     /// The real path of the working directory.
     root: []const u8,
     /// `root` as it is shown.
@@ -56,7 +67,7 @@ const Slot = struct {
 };
 
 /// A list that takes the place of the input.
-const Picker = enum { model, conversation, server };
+const Picker = enum { model, conversation, server, provider };
 
 /// What the mouse marked in the transcript.
 const Selection = struct {
@@ -109,9 +120,9 @@ pub const Mode = enum {
 
 const Phase = union(enum) {
     idle,
-    replying: *ollama.Turn,
+    replying: *client.Turn,
     /// Making a summary, and then going on with the work or not.
-    compacting: struct { turn: *ollama.Turn, resume_after: bool },
+    compacting: struct { turn: *client.Turn, resume_after: bool },
     /// The call at this index.
     running: struct { job: *tools.Job, entry: usize },
     approving: struct { entry: usize, repeatable: bool, option: usize = 0, ready_ms: i64 },
@@ -120,6 +131,8 @@ const Phase = union(enum) {
 /// Replies to one question before it stops by itself.
 const max_rounds = 60;
 const max_input_rows = 10;
+/// Hosted models take far more, but each reply costs as much as was read.
+const max_hosted_context = 200_000;
 
 const SlashCommand = struct { name: []const u8, about: []const u8 };
 const slash_commands = [_]SlashCommand{
@@ -128,6 +141,7 @@ const slash_commands = [_]SlashCommand{
     .{ .name = "/compact", .about = "Replace the conversation with a summary to free context" },
     .{ .name = "/resume", .about = "Go on with an earlier conversation" },
     .{ .name = "/model", .about = "Choose the model" },
+    .{ .name = "/settings", .about = "Choose the provider and set API keys" },
     .{ .name = "/think", .about = "Turn thinking on or off" },
     .{ .name = "/mcp", .about = "Start and stop MCP servers" },
     .{ .name = "/init", .about = "Write an AGENTS.md that describes this project" },
@@ -151,11 +165,18 @@ pub const App = struct {
     mode: Mode = .ask,
     theme: zui.Theme = .dark,
 
-    lookup: ?*ollama.Lookup = null,
+    provider: provider.Kind = .ollama,
+    accounts: std.EnumArray(provider.Kind, settings_mod.Account) = .initFill(.{}),
+    lookup: ?*client.Lookup = null,
+    looking_for: LookingFor = .traits,
     models: []const []const u8 = &.{},
-    thinks: bool = false,
-    has_tools: bool = false,
+    traits: client.Traits = .{},
     think: bool = true,
+    /// The provider whose API key is being entered, in place of the list.
+    entering: ?provider.Kind = null,
+    key_input: zui.TextInput,
+    /// The provider whose key goes away if the same is asked once more.
+    forgetting: ?provider.Kind = null,
 
     slots: []Slot = &.{},
     /// Where the conversations about this project are, or empty.
@@ -207,6 +228,16 @@ pub const App = struct {
     /// they pause for this long. They were not meant as its answer.
     guard_ms: i64 = 500,
 
+    /// What happens once a lookup is done.
+    const LookingFor = enum {
+        /// Nothing else, it was about the model in use.
+        traits,
+        /// The model was chosen, and is remembered.
+        model,
+        /// The provider is used from now on, with this key.
+        provider,
+    };
+
     pub fn init(gpa: Allocator, io: Io, config: Config) !App {
         var self: App = .{
             .gpa = gpa,
@@ -216,6 +247,9 @@ pub const App = struct {
             .list_arena = .init(gpa),
             .chat = .init(gpa),
             .input = .init(gpa),
+            .key_input = .initPassword(gpa),
+            .provider = config.settings.provider,
+            .accounts = config.settings.accounts,
         };
         errdefer self.deinit();
         self.input.wrap = true;
@@ -231,7 +265,9 @@ pub const App = struct {
         }
         for (config.problems) |problem| try self.say(.failure, "{s}", .{problem});
         try self.initServers();
-        try self.look(config.model);
+        const saved = self.accounts.get(self.provider).model;
+        self.config.model = if (config.model.len > 0) config.model else saved;
+        try self.look(self.config.model, .traits);
         return self;
     }
 
@@ -251,6 +287,7 @@ pub const App = struct {
         self.sent.deinit(self.gpa);
         self.copied.deinit(self.gpa);
         self.input.deinit();
+        self.key_input.deinit();
         self.chat.deinit();
         self.list_arena.deinit();
         self.arena.deinit();
@@ -287,7 +324,7 @@ pub const App = struct {
             },
             .paste => |text| blk: {
                 if (self.phase == .approving) break :blk .none;
-                try self.insertPasted(text);
+                if (self.entering != null) try self.pasteKey(text) else try self.insertPasted(text);
                 break :blk .none;
             },
             else => .none,
@@ -654,7 +691,7 @@ pub const App = struct {
         }.is;
 
         if (is(name, "/exit")) return .quit;
-        const changes_chat = is(name, "/clear") or is(name, "/compact") or is(name, "/init") or is(name, "/model") or is(name, "/resume") or is(name, "/mcp");
+        const changes_chat = is(name, "/clear") or is(name, "/compact") or is(name, "/init") or is(name, "/model") or is(name, "/settings") or is(name, "/resume") or is(name, "/mcp");
         if (changes_chat and self.isBusy()) {
             try self.say(.note, "Press esc to stop the model first.", .{});
             return .none;
@@ -679,16 +716,15 @@ pub const App = struct {
             if (self.chat.hasContext()) try self.compact(false) else try self.say(.note, "There is nothing to summarize yet.", .{});
         } else if (is(command, "/model")) {
             if (argument.len > 0) {
-                try self.look(argument);
+                try self.look(argument, .model);
             } else {
                 // The server may have new ones, or was not there before.
-                try self.look(self.config.model);
-                self.picker = .model;
-                self.picked = 0;
-                for (self.models, 0..) |model, i| {
-                    if (is(model, self.config.model)) self.picked = i;
-                }
+                try self.look(self.config.model, .traits);
+                self.pickModel();
             }
+        } else if (is(command, "/settings")) {
+            self.picker = .provider;
+            self.picked = @intFromEnum(self.provider);
         } else if (is(command, "/resume")) {
             try self.listConversations();
             if (self.conversations.len == 0) return self.sayNone("There are no earlier conversations in this directory.");
@@ -711,7 +747,8 @@ pub const App = struct {
     }
 
     fn toggleThinking(self: *App) !void {
-        if (!self.thinks) return self.say(.note, "This model does not think.", .{});
+        if (!self.traits.thinks) return self.say(.note, "This model does not think.", .{});
+        if (self.traits.always_thinks) return self.say(.note, "This model always thinks.", .{});
         self.think = !self.think;
     }
 
@@ -863,11 +900,20 @@ pub const App = struct {
 
     // --- Models ---
 
+    fn serverOf(self: *const App, kind: provider.Kind, key: []const u8) provider.Server {
+        return .{ .kind = kind, .base = if (kind == .ollama) self.config.base else self.config.addresses.get(kind), .key = key };
+    }
+
     /// Finds out about a model, and switches to it if it is there.
-    fn look(self: *App, model: []const u8) !void {
-        const next: *ollama.Lookup = try .start(self.gpa, self.io, self.config.base, model);
+    fn look(self: *App, model: []const u8, reason: LookingFor) !void {
+        return self.lookAt(self.serverOf(self.provider, self.accounts.get(self.provider).key), model, reason);
+    }
+
+    fn lookAt(self: *App, where: provider.Server, model: []const u8, reason: LookingFor) !void {
+        const next: *client.Lookup = try .start(self.gpa, self.io, where, model);
         if (self.lookup) |lookup| lookup.destroy();
         self.lookup = next;
+        self.looking_for = reason;
     }
 
     fn finishLookup(self: *App) !void {
@@ -876,7 +922,10 @@ pub const App = struct {
         self.lookup = null;
         defer lookup.destroy();
         const arena = self.arena.allocator();
-        if (lookup.models.len > 0) {
+        const kind = lookup.server.kind;
+        // Until it works, the one before stays in use.
+        const connecting = self.looking_for == .provider;
+        if (lookup.models.len > 0 and !(connecting and lookup.failure != null)) {
             const names = try arena.alloc([]const u8, lookup.models.len);
             for (names, lookup.models) |*to, from| to.* = try arena.dupe(u8, from);
             self.models = names;
@@ -884,12 +933,131 @@ pub const App = struct {
         }
         if (lookup.failure) |failure| {
             if (self.models.len == 0 and self.picker == .model) self.picker = null;
+            // The model may be gone, but the key is good.
+            if (connecting and lookup.models.len > 0 and self.accounts.get(kind).model.len > 0) {
+                self.accounts.getPtr(kind).model = "";
+                return self.lookAt(lookup.server, "", .provider);
+            }
             return self.say(.failure, "{s}", .{failure});
         }
         self.config.model = try arena.dupe(u8, lookup.model);
-        self.thinks = lookup.thinks;
-        self.has_tools = lookup.has_tools;
-        if (!self.has_tools) try self.say(.note, "{s} cannot call tools, so it can only talk.", .{self.config.model});
+        self.traits = lookup.traits;
+        if (self.looking_for != .traits) {
+            self.provider = kind;
+            // Ollama's models come and go, so none is remembered for it.
+            self.accounts.set(kind, .{ .key = try arena.dupe(u8, lookup.server.key), .model = if (kind == .ollama) "" else self.config.model });
+            if (connecting or kind != .ollama) try self.saveAccount(kind);
+        }
+        if (connecting and self.picker == .provider) {
+            self.stopEntering();
+            self.pickModel();
+        }
+        if (!self.traits.has_tools) try self.say(.note, "{s} cannot call tools, so it can only talk.", .{self.config.model});
+    }
+
+    fn pickModel(self: *App) void {
+        self.picker = .model;
+        self.picked = 0;
+        for (self.models, 0..) |model, i| {
+            if (std.mem.eql(u8, model, self.config.model)) self.picked = i;
+        }
+    }
+
+    /// Tokens that the conversation may take.
+    fn contextLimit(self: *const App) usize {
+        if (self.provider == .ollama) return self.config.context;
+        const wanted = if (self.config.context_given) self.config.context else max_hosted_context;
+        return if (self.traits.context > 0) @min(wanted, self.traits.context) else wanted;
+    }
+
+    // --- Settings ---
+
+    fn saveAccount(self: *App, kind: provider.Kind) !void {
+        if (self.config.settings_file.len == 0) {
+            if (self.accounts.get(kind).key.len > 0) try self.say(.note, "The API key is forgotten when you quit, since the settings cannot be saved.", .{});
+            return;
+        }
+        settings_mod.save(self.gpa, self.io, self.config.settings_file, self.provider, kind, self.accounts.get(kind)) catch |err|
+            try self.say(.failure, "Cannot save {s} ({t}).", .{ self.config.settings_file, err });
+    }
+
+    fn connect(self: *App, kind: provider.Kind, key: []const u8) !void {
+        try self.lookAt(self.serverOf(kind, key), self.accounts.get(kind).model, .provider);
+    }
+
+    fn isConnecting(self: *const App) bool {
+        return self.lookup != null and self.looking_for == .provider;
+    }
+
+    fn stopConnecting(self: *App) void {
+        if (!self.isConnecting()) return;
+        self.lookup.?.destroy();
+        self.lookup = null;
+    }
+
+    fn startEntering(self: *App, kind: provider.Kind) void {
+        self.stopConnecting();
+        self.stopEntering();
+        self.entering = kind;
+    }
+
+    fn stopEntering(self: *App) void {
+        self.entering = null;
+        std.crypto.secureZero(u8, self.key_input.value.items);
+        self.key_input.clear();
+    }
+
+    fn pasteKey(self: *App, text: []const u8) !void {
+        self.stopConnecting();
+        try self.key_input.paste(std.mem.trim(u8, text, " \t\r\n"));
+    }
+
+    fn handleEnteringKey(self: *App, kind: provider.Kind, key: Key) !void {
+        if (key.is(.escape)) {
+            self.stopConnecting();
+            return self.stopEntering();
+        }
+        if (key.is(.enter)) {
+            const text = std.mem.trim(u8, self.key_input.text(), " ");
+            if (text.len == 0) return;
+            if (!provider.isKey(text)) return self.say(.failure, "That is not an API key. It has only letters, digits and signs, without spaces.", .{});
+            return self.connect(kind, text);
+        }
+        if (self.config.keys.find(key) == .paste) {
+            var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+            defer scratch.deinit();
+            if (self.config.clipboard.read(scratch.allocator(), self.io)) |text| try self.pasteKey(text);
+            return;
+        }
+        // What is checked is what is in the field.
+        if (try self.key_input.handleKey(key)) self.stopConnecting();
+    }
+
+    fn handleProviderKey(self: *App, kind: provider.Kind, key: Key) !void {
+        const again = self.forgetting == kind;
+        self.forgetting = null;
+        const has_key = self.accounts.get(kind).key.len > 0;
+        if (key.is(.enter)) {
+            if (kind.needsKey() and !has_key) return self.startEntering(kind);
+            return self.connect(kind, self.accounts.get(kind).key);
+        }
+        if (!kind.needsKey()) return;
+        if (key.matches('e', .{})) return self.startEntering(kind);
+        if (!has_key or !(key.matches('d', .{}) or key.is(.delete))) return;
+        if (!again) {
+            self.forgetting = kind;
+            return;
+        }
+        self.stopConnecting();
+        self.accounts.set(kind, .{});
+        if (self.provider == kind) {
+            self.provider = .ollama;
+            self.config.model = "";
+            self.models = &.{};
+            self.traits = .{};
+            try self.look("", .traits);
+        }
+        try self.saveAccount(kind);
     }
 
     fn pickerRows(self: *const App) usize {
@@ -897,25 +1065,33 @@ pub const App = struct {
             .model => self.models.len,
             .conversation => self.conversations.len,
             .server => self.slots.len,
+            .provider => std.enums.values(provider.Kind).len,
         };
     }
 
     fn handlePickerKey(self: *App, picker: Picker, key: Key) !void {
+        if (self.entering) |kind| return self.handleEnteringKey(kind, key);
         const n = self.pickerRows();
         if (key.is(.escape) or n == 0) {
+            if (picker == .provider) self.stopConnecting();
+            self.forgetting = null;
             self.picker = null;
             self.picked = 0;
         } else if (key.is(.up)) {
             self.picked = (self.picked + n - 1) % n;
+            self.forgetting = null;
         } else if (key.is(.down)) {
             self.picked = (self.picked + 1) % n;
+            self.forgetting = null;
+        } else if (picker == .provider) {
+            return self.handleProviderKey(@enumFromInt(self.picked), key);
         } else if (key.is(.enter)) {
             const picked = self.picked;
             // There may be more than one server to start.
             if (picker == .server) return self.toggleServer(&self.slots[picked]);
             self.picker = null;
             self.picked = 0;
-            if (picker == .model) try self.look(self.models[picked]) else try self.open(self.conversations[picked].id);
+            if (picker == .model) try self.look(self.models[picked], .model) else try self.open(self.conversations[picked].id);
         }
     }
 
@@ -932,7 +1108,7 @@ pub const App = struct {
         self.scroll = null;
         if (self.config.model.len == 0) {
             // The server may be there by now.
-            if (self.lookup == null) try self.look("");
+            if (self.lookup == null) try self.look("", .traits);
             return self.say(.failure, "There is no model yet. Send the message again once one is found, or see /model.", .{});
         }
         self.rounds = 0;
@@ -948,7 +1124,7 @@ pub const App = struct {
         }
         // The server would silently drop the start of what does not fit.
         const expected = self.context_used + self.bytes_since / 4;
-        if (self.context_used > 0 and expected > self.config.context / 5 * 4) return self.compact(true);
+        if (self.context_used > 0 and expected > self.contextLimit() / 5 * 4) return self.compact(true);
         self.rounds += 1;
         const turn = try self.startTurn(false);
         self.phase = .{ .replying = turn };
@@ -960,20 +1136,22 @@ pub const App = struct {
         self.phase = .{ .compacting = .{ .turn = try self.startTurn(true), .resume_after = resume_after } };
     }
 
-    fn startTurn(self: *App, summarize: bool) !*ollama.Turn {
+    fn startTurn(self: *App, summarize: bool) !*client.Turn {
         var scratch: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch.deinit();
         const arena = scratch.allocator();
-        const body = try self.chat.write(arena, .{
+        const request: chat_mod.Request = .{
             .model = self.config.model,
             .system = try self.systemPrompt(arena),
             .context = self.config.context,
-            .think = if (self.thinks) self.think else null,
-            .tools = if (self.has_tools) try self.toolSchemas(arena) else null,
+            .think = if (self.traits.thinks) self.think or self.traits.always_thinks else null,
+            .max_output = self.traits.max_output,
+            .tools = if (self.traits.has_tools) try self.toolSchemas(arena) else null,
             .summarize = summarize,
-        });
+        };
+        const body = try provider.write(self.provider, arena, &self.chat, request);
         self.thinking_since_ms = null;
-        return .start(self.gpa, self.io, self.config.base, body);
+        return .start(self.gpa, self.io, self.serverOf(self.provider, self.accounts.get(self.provider).key), body, try provider.origin(self.provider, arena, request));
     }
 
     fn systemPrompt(self: *const App, arena: Allocator) ![]const u8 {
@@ -1027,7 +1205,7 @@ pub const App = struct {
         }
     }
 
-    fn receive(self: *App, turn: *ollama.Turn) !void {
+    fn receive(self: *App, turn: *client.Turn) !void {
         const entry = self.chat.last().?;
         try turn.take(self.chat.arena.allocator(), &entry.thinking, &entry.text);
         if (entry.thinking.items.len > 0 and self.thinking_since_ms == null) self.thinking_since_ms = self.now();
@@ -1039,7 +1217,7 @@ pub const App = struct {
         if (entry.thinking_ms == 0) entry.thinking_ms = @max(self.now() - since, 1);
     }
 
-    fn finishReply(self: *App, turn: *ollama.Turn) !void {
+    fn finishReply(self: *App, turn: *client.Turn) !void {
         self.unsaved = true;
         self.phase = .idle;
         defer turn.destroy();
@@ -1049,16 +1227,23 @@ pub const App = struct {
         }
         self.context_used = turn.prompt_tokens + turn.reply_tokens;
         self.bytes_since = 0;
-        const empty = self.chat.last().?.text.items.len == 0 and turn.calls.items.len == 0;
+        const reply = self.chat.last().?;
+        const empty = reply.text.items.len == 0 and turn.calls.items.len == 0;
+        if (turn.raw.len > 0) {
+            reply.raw = try self.chat.arena.allocator().dupe(u8, turn.raw);
+            reply.origin = try self.chat.arena.allocator().dupe(u8, turn.origin);
+        }
         for (turn.calls.items) |call| try self.chat.addCall(call);
-        if (turn.cut_off) {
-            try self.say(.note, "The answer was cut off, because the context is full. /compact makes room.", .{});
-        } else if (empty) try self.say(.note, "The model gave no answer.", .{});
+        switch (turn.cut_off) {
+            .context => try self.say(.note, "The answer was cut off, because the context is full. /compact makes room.", .{}),
+            .length => try self.say(.note, "The answer was cut off, because it reached the longest that is allowed.", .{}),
+            .none => if (empty) try self.say(.note, "The model gave no answer.", .{}),
+        }
         if (turn.calls.items.len == 0) return self.finish();
         try self.nextCall();
     }
 
-    fn finishCompact(self: *App, turn: *ollama.Turn, resume_after: bool) !void {
+    fn finishCompact(self: *App, turn: *client.Turn, resume_after: bool) !void {
         self.phase = .idle;
         defer turn.destroy();
         if (turn.failure) |failure| {
@@ -1233,7 +1418,7 @@ pub const App = struct {
 
         const panel_rows: u16 = switch (self.phase) {
             .approving => 6,
-            else => if (self.picker != null) @intCast(@min(self.pickerRows(), 10) + 3) else 0,
+            else => if (self.entering != null) 5 else if (self.picker != null) @intCast(@min(self.pickerRows(), 10) + 3) else 0,
         };
         var input_view = self.input;
         const input_rows = inputRows(&input_view, area.width -| 6, @min(max_input_rows, area.height / 3));
@@ -1252,6 +1437,8 @@ pub const App = struct {
         if (status_rows > 0) self.drawStatus(slots[2], buf);
         if (self.phase == .approving) {
             self.drawApproval(slots[3], buf);
+        } else if (self.entering) |kind| {
+            self.drawEntering(kind, slots[3], frame);
         } else if (self.picker) |picker| {
             self.drawPicker(picker, slots[3], buf);
         } else {
@@ -1345,7 +1532,7 @@ pub const App = struct {
         _ = own.setString(x, inner.y, "agent-tui", inner.right() -| x, Style.default.withBold());
         const model = if (self.config.model.len > 0) self.config.model else if (self.lookup != null) "looking for models…" else "no model";
         const lines = [_][2][]const u8{
-            .{ "model   ", std.fmt.allocPrint(arena, "{s} at {s}", .{ model, self.config.base }) catch return },
+            .{ "model   ", std.fmt.allocPrint(arena, "{s} at {s}", .{ model, if (self.provider == .ollama) self.config.base else self.provider.name() }) catch return },
             .{ "folder  ", if (self.config.instructions_file.len > 0) std.fmt.allocPrint(arena, "{s} with {s}", .{ self.config.folder, self.config.instructions_file }) catch return else self.config.folder },
         };
         for (lines, 1..) |line, i| {
@@ -1425,11 +1612,40 @@ pub const App = struct {
         }
     }
 
+    fn drawEntering(self: *App, kind: provider.Kind, area: Rect, frame: *zui.Frame) void {
+        const buf = frame.buffer;
+        var scratch: [64]u8 = undefined;
+        const block: zui.Block = .{
+            .borders = .rounded,
+            .style = self.theme.accent,
+            .title = std.fmt.bufPrint(&scratch, " API key for {s} ", .{kind.name()}) catch unreachable,
+            .padding = .symmetric(1, 0),
+        };
+        block.render(area, buf);
+        const inner = block.innerArea(area);
+        if (inner.isEmpty()) return;
+        _ = buf.setString(inner.x, inner.y, ">", 1, self.theme.accent);
+        const field: Rect = .init(inner.x + 2, inner.y, inner.width -| 2, 1);
+        self.key_input.render(field, buf);
+        frame.setCursor(self.key_input.cursorPosition(field));
+        if (inner.height < 2) return;
+        if (self.isConnecting()) {
+            _ = buf.setString(inner.x, inner.y + 1, "Checking the key…", inner.width, self.theme.accent);
+            return;
+        }
+        const x = buf.setString(inner.x, inner.y + 1, "Get one at ", inner.width, self.theme.muted);
+        _ = buf.setString(x, inner.y + 1, kind.keyPage(), inner.right() -| x, .default);
+        if (inner.height < 3) return;
+        const where = if (self.config.settings_file.len > 0) "It is kept in a file that only you can read." else "It is kept until you quit.";
+        _ = buf.setString(inner.x, inner.y + 2, where, inner.width, self.theme.muted);
+    }
+
     fn drawPicker(self: *App, picker: Picker, area: Rect, buf: *zui.Buffer) void {
         const block: zui.Block = .{ .borders = .rounded, .style = self.theme.accent, .title = switch (picker) {
             .model => " Model ",
             .conversation => " Conversations ",
             .server => " MCP servers, enter to start or stop ",
+            .provider => " Providers ",
         } };
         block.render(area, buf);
         const inner = block.innerArea(area);
@@ -1471,6 +1687,21 @@ pub const App = struct {
                     } else if (!slot.trusted) .{ "not allowed yet, see above for what it runs", self.theme.warning } else if (slot.failure.len > 0) .{ slot.failure, self.theme.danger } else .{ "off", self.theme.muted };
                     _ = buf.setString(end, y, state, inner.right() -| end, color);
                 },
+                .provider => {
+                    const kind: provider.Kind = @enumFromInt(i);
+                    const end = @max(buf.setString(x, y, kind.title(), inner.right() -| x, style) + 2, x + 22);
+                    const has_key = self.accounts.get(kind).key.len > 0;
+                    const state: []const u8, const color: Style = if (self.forgetting == kind)
+                        .{ "press d again to remove its API key", self.theme.warning }
+                    else if (self.isConnecting() and self.lookup.?.server.kind == kind)
+                        .{ "connecting…", self.theme.accent }
+                    else if (self.provider == kind)
+                        .{ "✓ in use", self.theme.success }
+                    else if (!kind.needsKey())
+                        .{ self.config.base, self.theme.muted }
+                    else if (has_key) .{ "has an API key", self.theme.muted } else .{ "needs an API key", self.theme.muted };
+                    _ = buf.setString(end, y, state, inner.right() -| end, color);
+                },
             }
         }
     }
@@ -1502,7 +1733,15 @@ pub const App = struct {
         const line = row(area, 0).?;
         const muted = self.theme.muted;
         if (self.phase == .approving or self.picker != null) {
-            _ = buf.setString(line.x, line.y, "↑↓ choose · enter confirm · esc cancel", line.width, muted);
+            const hint = if (self.phase == .approving)
+                "↑↓ choose · enter confirm · esc cancel"
+            else if (self.entering != null)
+                "enter check and save · esc back"
+            else if (self.picker == .provider)
+                "↑↓ choose · enter use · e enter API key · d remove it · esc close"
+            else
+                "↑↓ choose · enter confirm · esc cancel";
+            _ = buf.setString(line.x, line.y, hint, line.width, muted);
             return;
         }
         var matching: [slash_commands.len]SlashCommand = undefined;
@@ -1525,9 +1764,9 @@ pub const App = struct {
         }
 
         var scratch: [192]u8 = undefined;
-        const percent = (self.context_used + self.bytes_since / 4) * 100 / self.config.context;
+        const percent = (self.context_used + self.bytes_since / 4) * 100 / self.contextLimit();
         const right = std.fmt.bufPrint(&scratch, "{s} · context {d}%", .{
-            if (!self.thinks) "no thinking" else if (self.think) "thinking" else "thinking off",
+            if (!self.traits.thinks) "no thinking" else if (self.think or self.traits.always_thinks) "thinking" else "thinking off",
             percent,
         }) catch return;
         const right_width = zui.text.width(right);
@@ -1579,7 +1818,7 @@ pub const App = struct {
             if (key.len > 0) try lines.append(arena, try std.fmt.allocPrint(arena, "{s:<16}  {s}", .{ key, about }));
         }
         try lines.append(arena, "");
-        try lines.append(arena, "/clear  /compact  /resume  /model  /think  /mcp  /init  /copy  /exit");
+        try lines.append(arena, "/clear  /compact  /resume  /model  /settings  /think  /mcp  /init  /copy  /exit");
         return lines.items;
     }
 };
