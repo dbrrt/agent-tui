@@ -65,7 +65,10 @@ pub fn find(lookup: *client.Lookup) !void {
     const Show = struct { capabilities: []const []const u8 = &.{} };
     const body = try std.json.Stringify.valueAlloc(arena, .{ .model = lookup.model }, .{});
     const show = try lookup.ask(Show, "/api/show", body) orelse return;
+    // Older versions do not tell.
+    lookup.traits.blind = show.capabilities.len > 0;
     for (show.capabilities) |capability| {
+        if (std.mem.eql(u8, capability, "vision")) lookup.traits.blind = false;
         if (std.mem.eql(u8, capability, "thinking")) lookup.traits.thinks = true;
         if (std.mem.eql(u8, capability, "tools")) lookup.traits.has_tools = true;
     }

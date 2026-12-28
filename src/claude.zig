@@ -5,6 +5,7 @@
 const std = @import("std");
 const clean = @import("clean.zig");
 const client = @import("client.zig");
+const Image = @import("image.zig").Image;
 const sandbox_mod = @import("sandbox.zig");
 const store = @import("store.zig");
 const tools = @import("tools.zig");
@@ -75,6 +76,20 @@ pub const Batch = struct {
 
     pub fn deinit(self: *Batch) void {
         self.arena.deinit();
+    }
+};
+
+/// What the user says, as Claude Code takes it.
+pub const Message = struct {
+    text: []const u8,
+    images: []const Image = &.{},
+
+    pub fn jsonStringify(self: Message, js: anytype) !void {
+        if (self.images.len == 0) return js.write(self.text);
+        try js.beginArray();
+        for (self.images) |image| try js.write(.{ .type = "image", .source = .{ .type = "base64", .media_type = image.mime, .data = image.data } });
+        try js.write(.{ .type = "text", .text = self.text });
+        try js.endArray();
     }
 };
 
@@ -188,7 +203,7 @@ pub const Agent = struct {
         try stdin.writeStreamingAll(agent.io, "\n");
     }
 
-    pub fn say(agent: *Agent, text: []const u8, plan: bool) !void {
+    pub fn say(agent: *Agent, message: Message, plan: bool) !void {
         if (plan != agent.plans) {
             agent.requests += 1;
             var id: [32]u8 = undefined;
@@ -199,7 +214,7 @@ pub const Agent = struct {
             });
             agent.plans = plan;
         }
-        try agent.send(.{ .type = "user", .message = .{ .role = "user", .content = text } });
+        try agent.send(.{ .type = "user", .message = .{ .role = "user", .content = message } });
     }
 
     /// `input` is what the question had.

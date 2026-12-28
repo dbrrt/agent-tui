@@ -3,6 +3,7 @@
 const std = @import("std");
 const tools = @import("tools.zig");
 const clean = @import("clean.zig");
+const Image = @import("image.zig").Image;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -12,6 +13,8 @@ pub const Entry = struct {
     text: std.ArrayList(u8) = .empty,
     /// `text` as it is drawn, if that is something else.
     shown: ?[]const u8 = null,
+    /// Sent with a message of the user.
+    images: []const Image = &.{},
     thinking: std.ArrayList(u8) = .empty,
     thinking_ms: i64 = 0,
     /// The reply as a hosted provider sent it, as a JSON array. They want
@@ -56,8 +59,13 @@ pub const Request = struct {
 
 /// A part of the conversation, for providers other than Ollama.
 pub const Step = union(enum) {
-    user: []const u8,
+    user: User,
     reply: Reply,
+
+    pub const User = struct {
+        text: []const u8,
+        images: []const Image = &.{},
+    };
 
     pub const Reply = struct {
         text: []const u8,
@@ -145,6 +153,12 @@ pub const Chat = struct {
         self.start = self.entries.items.len;
     }
 
+    /// Whether the model still gets an image.
+    pub fn hasImages(self: *const Chat) bool {
+        for (self.entries.items[self.start..]) |entry| if (entry.images.len > 0) return true;
+        return false;
+    }
+
     /// Whether there is anything to summarize.
     pub fn hasContext(self: *const Chat) bool {
         for (self.entries.items[self.start..]) |entry| switch (entry.kind) {
@@ -183,7 +197,11 @@ pub const Chat = struct {
             question = i;
         };
         for (entries, 0..) |entry, i| switch (entry.kind) {
-            .user => try js.write(.{ .role = "user", .content = entry.text.items }),
+            .user => if (entry.images.len == 0) try js.write(.{ .role = "user", .content = entry.text.items }) else {
+                const images = try arena.alloc([]const u8, entry.images.len);
+                for (images, entry.images) |*data, image| data.* = image.data;
+                try js.write(.{ .role = "user", .content = entry.text.items, .images = images });
+            },
             .assistant => {
                 const calls = callsAfter(entries, i);
                 if (entry.text.items.len == 0 and calls.len == 0) continue;
@@ -235,7 +253,7 @@ pub const Chat = struct {
     /// the entries of the reply that made them.
     pub fn steps(self: *const Chat, arena: Allocator, options: StepOptions) ![]const Step {
         var out: std.ArrayList(Step) = .empty;
-        if (self.summary.len > 0) try out.append(arena, .{ .user = try self.summaryMessage(arena) });
+        if (self.summary.len > 0) try out.append(arena, .{ .user = .{ .text = try self.summaryMessage(arena) } });
         const entries = self.entries.items[self.start..];
         // The first entry from which on replies go out as they came.
         var raw_from: usize = 0;
@@ -244,7 +262,7 @@ pub const Chat = struct {
             if (entry.kind == .assistant and said_something and !comesBack(entry, options)) raw_from = i + 1;
         };
         for (entries, 0..) |entry, i| switch (entry.kind) {
-            .user => try out.append(arena, .{ .user = entry.text.items }),
+            .user => try out.append(arena, .{ .user = .{ .text = entry.text.items, .images = entry.images } }),
             .assistant => {
                 const calls = callsAfter(entries, i);
                 if (entry.text.items.len == 0 and calls.len == 0) continue;
@@ -267,11 +285,11 @@ pub const Chat = struct {
                     try results.print(arena, "[Result of {s}]\n{s}\n", .{ call.call.name, result });
                 }
                 try out.append(arena, .{ .reply = .{ .text = std.mem.trimStart(u8, said.items, "\n") } });
-                try out.append(arena, .{ .user = results.items });
+                try out.append(arena, .{ .user = .{ .text = results.items } });
             },
             .tool, .note, .failure => {},
         };
-        if (options.summarize) try out.append(arena, .{ .user = summary_prompt });
+        if (options.summarize) try out.append(arena, .{ .user = .{ .text = summary_prompt } });
         return out.items;
     }
 
@@ -365,5 +383,5 @@ test "replies go back to who sent them" {
     const words = try chat.steps(a, .{ .origin = "a", .calls_in_words = true, .summarize = true });
     try testing.expectEqual(10, words.len);
     try testing.expectEqualStrings("Well.\n[Called bash with {}]", words[1].reply.text);
-    try testing.expectEqualStrings("[Result of bash]\nout\n", words[2].user);
+    try testing.expectEqualStrings("[Result of bash]\nout\n", words[2].user.text);
 }

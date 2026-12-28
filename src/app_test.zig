@@ -1495,3 +1495,121 @@ test "Claude Code does not run where the sandbox is broken" {
     try s.h.expectVisible("There is no bwrap.");
     try testing.expectError(error.FileNotFound, heard(&s));
 }
+
+/// Drops an image on the input, and returns its data as it is sent.
+fn dropImage(s: *Setup, name: []const u8, comptime rest: []const u8) ![]const u8 {
+    const bytes = "\x89PNG\r\n\x1a\n" ++ rest;
+    try s.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = bytes });
+    const a = s.arena.allocator();
+    _ = s.h.paste(try std.fmt.allocPrint(a, "'{s}/{s}' ", .{ s.app.config.root, name }));
+    const encoder = std.base64.standard.Encoder;
+    return encoder.encode(try a.alloc(u8, encoder.calcSize(bytes.len)), bytes);
+}
+
+const show_vision: FakeServer.Reply = .{ .body = "{\"capabilities\":[\"tools\",\"vision\"]}" };
+
+test "a dropped image goes out with the message" {
+    var s: Setup = undefined;
+    try s.initWith(&.{ tags, show_vision, answer("A cat."), answer("Two."), tags, show_vision, answer("Still.") }, .{ .base = "", .root = "", .state = "state" });
+    defer s.deinit();
+    const a = s.arena.allocator();
+    const first = try dropImage(&s, "my cat.png", "1");
+    try testing.expectEqualStrings("[my cat.png] ", s.app.input.text());
+    try s.h.expectVisible("[my cat.png]");
+    try s.say("what is it?");
+    try s.h.expectVisible("> [my cat.png] what is it?");
+    const with_first = try std.fmt.allocPrint(a, "\"content\":\"[my cat.png] what is it?\",\"images\":[\"{s}\"]", .{first});
+    try expectContains(s.lastRequest(), with_first);
+
+    // Another one of the same name, and one that was taken out again.
+    _ = try dropImage(&s, "gone.png", "3");
+    s.app.input.clear();
+    const second = try dropImage(&s, "my cat.png", "2");
+    try s.say("and this?");
+    try expectContains(s.lastRequest(), try std.fmt.allocPrint(a, "\"content\":\"[my cat.png 2] and this?\",\"images\":[\"{s}\"]", .{second}));
+
+    try s.restart(true);
+    try s.say("sure?");
+    try expectContains(s.lastRequest(), with_first);
+}
+
+test "Claude Code gets images, and those from before too" {
+    var s: Setup = undefined;
+    try s.initWith(&.{}, with_claude);
+    defer s.deinit();
+    const a = s.arena.allocator();
+    const first = try dropImage(&s, "a.png", "1");
+    try s.say("what is it?");
+    const image = "{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"{s}\"}}}}";
+    try expectContains(try heard(&s), try std.fmt.allocPrint(a, "\"content\":[" ++ image ++ ",{{\"type\":\"text\",\"text\":\"[a.png] what is it?\"}}]", .{first}));
+    const second = try dropImage(&s, "b.png", "2");
+    try s.say("and this?");
+    try expectContains(try heard(&s), try std.fmt.allocPrint(a, "\"content\":[" ++ image ++ ",{{\"type\":\"text\",\"text\":\"[b.png] and this?\"}}]", .{second}));
+    // It has forgotten the conversation, so it gets all of it.
+    try s.say("do lose");
+    try s.say("once more");
+    try expectContains(try heard(&s), try std.fmt.allocPrint(a, "\"content\":[" ++ image ++ "," ++ image ++ ",{{\"type\":\"text\",\"text\":\"This is our", .{ first, second }));
+}
+
+test "a pasted path that is no image stays a path" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show_vision });
+    defer s.deinit();
+    _ = s.h.paste("/no/such/file.png");
+    try testing.expectEqualStrings("/no/such/file.png", s.app.input.text());
+    try s.h.expectVisible("The image cannot be read");
+}
+
+test "a model that cannot see gets no image" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show });
+    defer s.deinit();
+    _ = try dropImage(&s, "a.png", "1");
+    try s.say("look");
+    try s.h.expectVisible("tiny cannot see images.");
+    try testing.expectEqualStrings("[a.png] look", s.app.input.text());
+    try testing.expectEqual(2, s.server.requests.items.len);
+}
+
+test "a refused image is explained" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show_vision, .{ .status = "400 Bad Request", .body = "{\"error\":\"No.\"}" } });
+    defer s.deinit();
+    _ = try dropImage(&s, "a.png", "1");
+    try s.say("look");
+    try s.h.expectVisible("Ollama: No.");
+    try s.h.expectVisible("This may be because of an image");
+}
+
+test "each provider gets images in its own form" {
+    const chat_mod = @import("chat.zig");
+    const provider = @import("provider.zig");
+    var chat: chat_mod.Chat = .init(testing.allocator);
+    defer chat.deinit();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    (try chat.add(.user, "look")).images = &.{.{ .mime = "image/png", .data = "AAAA" }};
+    const request: chat_mod.Request = .{ .model = "m", .system = "S", .context = 4096, .think = null, .tools = null };
+    for ([_]struct { provider.Kind, []const u8 }{
+        .{
+            .ollama,
+            \\{"role":"user","content":"look","images":["AAAA"]}
+        },
+        .{
+            .anthropic,
+            \\{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}},{"type":"text","text":"look"}]}
+        },
+        .{
+            .openai,
+            \\{"role":"user","content":[{"type":"input_image","detail":"auto","image_url":"data:image/png;base64,AAAA"},{"type":"input_text","text":"look"}]}
+        },
+        .{
+            .google,
+            \\{"type":"user_input","content":[{"type":"image","mime_type":"image/png","data":"AAAA"},{"type":"text","text":"look"}]}
+        },
+        .{
+            .mistral,
+            \\{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},{"type":"text","text":"look"}]}
+        },
+    }) |case| try expectContains(try provider.write(case[0], scratch.allocator(), &chat, request), case[1]);
+}

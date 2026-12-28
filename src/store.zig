@@ -4,6 +4,7 @@
 const std = @import("std");
 const chat_mod = @import("chat.zig");
 const clean = @import("clean.zig");
+const Image = @import("image.zig").Image;
 const tools = @import("tools.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -34,6 +35,7 @@ const Body = struct {
 const Saved = struct {
     kind: Entry.Kind,
     text: []const u8 = "",
+    images: []const Image = &.{},
     thinking: []const u8 = "",
     thinking_ms: i64 = 0,
     name: []const u8 = "",
@@ -88,6 +90,7 @@ pub fn save(gpa: Allocator, io: Io, dir: []const u8, id: []const u8, root: []con
     for (entries, chat.entries.items) |*to, from| to.* = .{
         .kind = from.kind,
         .text = from.text.items,
+        .images = from.images,
         .thinking = from.thinking.items,
         .thinking_ms = from.thinking_ms,
         .name = from.call.name,
@@ -186,6 +189,9 @@ pub fn load(gpa: Allocator, io: Io, dir: []const u8, id: []const u8) !Loaded {
             const entry = try chat.add(saved.kind, saved.text);
             try entry.thinking.appendSlice(own, saved.thinking);
             entry.thinking_ms = saved.thinking_ms;
+            const images = try own.alloc(Image, saved.images.len);
+            for (images, saved.images) |*to, from| to.* = try from.dupe(own);
+            entry.images = images;
             const raw = if (saved.raw.len > 0) std.json.parseFromSliceLeaky(std.json.Value, arena, saved.raw, .{}) catch .null else .null;
             if (raw == .array) {
                 entry.raw = try own.dupe(u8, saved.raw);
@@ -215,7 +221,7 @@ test "a conversation comes back as it was" {
     defer chat.deinit();
     _ = try chat.add(.user, "before");
     try chat.compact("the summary");
-    _ = try chat.add(.user, "do \"it\"\tnow");
+    (try chat.add(.user, "do \"it\"\tnow")).images = &.{.{ .marker = "[a.png]", .mime = "image/png", .data = "AAAA" }};
     const said = try chat.add(.assistant, "Sure.");
     try said.thinking.appendSlice(chat.arena.allocator(), "hm");
     said.thinking_ms = 1500;
@@ -242,6 +248,9 @@ test "a conversation comes back as it was" {
     try chat.finishCall(chat.last().?, .rejected, "Interrupted. It may have been done in part.");
     const request: chat_mod.Request = .{ .model = "m", .system = "S", .context = 4096, .think = true, .tools = null };
     try testing.expectEqualStrings(try chat.write(a, request), try loaded.chat.write(a, request));
+    const image = loaded.chat.entries.items[1].images[0];
+    try testing.expectEqualStrings("[a.png]", image.marker);
+    try testing.expectEqualStrings("image/png", image.mime);
     const edit = loaded.chat.entries.items[3];
     try testing.expectEqualStrings("a", edit.subject);
     try testing.expectEqualStrings("call-1", edit.call.id);

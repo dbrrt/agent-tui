@@ -48,7 +48,17 @@ pub fn write(kind: provider.Kind, arena: Allocator, chat: *const chat_mod.Chat, 
         .calls_in_words = true,
         .summarize = request.summarize,
     })) |step| switch (step) {
-        .user => |text| try js.write(.{ .role = "user", .content = text }),
+        .user => |user| if (user.images.len == 0) try js.write(.{ .role = "user", .content = user.text }) else {
+            try js.beginObject();
+            try js.objectField("role");
+            try js.write("user");
+            try js.objectField("content");
+            try js.beginArray();
+            for (user.images) |image| try js.write(.{ .type = "image_url", .image_url = .{ .url = try image.url(arena) } });
+            try js.write(.{ .type = "text", .text = user.text });
+            try js.endArray();
+            try js.endObject();
+        },
         .reply => |reply| {
             if (reply.raw.len > 0) {
                 try client.writeItems(&js, arena, reply.raw);

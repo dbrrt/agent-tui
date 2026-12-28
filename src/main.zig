@@ -34,7 +34,7 @@ const usage =
     \\
 ;
 
-const version = "0.1.0";
+const version = "0.2.0";
 
 fn fail(comptime fmt: []const u8, args: anytype) noreturn {
     std.debug.print("agent-tui: " ++ fmt ++ "\n", args);
@@ -210,6 +210,7 @@ test {
     _ = clean;
     _ = clipboard;
     _ = keys_mod;
+    _ = @import("image.zig");
     _ = ollama;
     _ = app_mod;
     _ = mcp;

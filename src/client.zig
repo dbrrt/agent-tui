@@ -189,6 +189,8 @@ pub const Turn = struct {
     origin: []const u8 = "",
     /// Why it failed, or null.
     failure: ?[]const u8 = null,
+    /// The provider did not take the request as it is.
+    refused: bool = false,
     /// It ended because there was no more room, or because it got too long.
     cut_off: enum { none, context, length } = .none,
     prompt_tokens: usize = 0,
@@ -269,6 +271,7 @@ pub const Turn = struct {
                 body = other;
                 continue;
             };
+            turn.refused = isRefusal(status);
             if (!isPassing(status) or refused.final or repeats == max_repeats) return;
             const seconds = refused.wait_s orelse @as(u32, 2) << repeats;
             if (seconds > max_wait_s) return;
@@ -278,6 +281,7 @@ pub const Turn = struct {
             try turn.io.sleep(.fromSeconds(seconds), .awake);
         }
         turn.failure = null;
+        turn.refused = false;
         defer exchange.close();
 
         const reader = exchange.response.reader(&exchange.transfer);
@@ -305,6 +309,14 @@ pub const Turn = struct {
         return switch (@intFromEnum(status)) {
             // The last one is how Anthropic says that it is overloaded.
             429, 502, 503, 504, 529 => true,
+            else => false,
+        };
+    }
+
+    /// Whether it is about what was sent, and not about the key or the server.
+    fn isRefusal(status: std.http.Status) bool {
+        return switch (@intFromEnum(status)) {
+            400, 404, 413, 415, 422 => true,
             else => false,
         };
     }
@@ -400,6 +412,8 @@ pub const Traits = struct {
     /// Whether it does is not known, and not asked for.
     thinks_by_itself: bool = false,
     has_tools: bool = false,
+    /// It is known that it takes no images.
+    blind: bool = false,
     /// The most tokens it takes, or 0 if that is not known.
     context: usize = 0,
     /// The provider does not say, so `context` is only what is usual.
