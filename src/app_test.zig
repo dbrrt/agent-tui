@@ -69,6 +69,8 @@ const Setup = struct {
     fn restart(self: *Setup, continues: bool) !void {
         var config = self.app.config;
         config.continues = continues;
+        // The app keeps the name of the model it found in its own memory.
+        config.model = try self.arena.allocator().dupe(u8, config.model);
         self.h.deinit();
         self.app.deinit();
         self.app = try .init(testing.allocator, testing.io, config);
