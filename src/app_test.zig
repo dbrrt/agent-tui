@@ -535,6 +535,126 @@ test "marking the conversation with the mouse and copying it" {
     try testing.expectEqualStrings("a", s.app.input.text());
 }
 
+fn rightClick(s: *Setup, col: u16, row: u16) void {
+    _ = s.h.sendMouse(.{ .col = col, .row = row, .button = .right, .action = .press });
+    _ = s.h.sendMouse(.{ .col = col, .row = row, .button = .right, .action = .release });
+    s.h.render();
+}
+
+fn click(s: *Setup, col: u16, row: u16) void {
+    mouse(s, .press, col, row);
+    mouse(s, .release, col, row);
+}
+
+test "the right button copies and pastes" {
+    var s: Setup = undefined;
+    try s.initWith(&.{ tags, show, answer("Some **bold** words.") }, .{ .base = "", .root = "", .clipboard = .{
+        .readers = &.{&.{ "printf", "pasted" }},
+    } });
+    defer s.deinit();
+    try s.say("go");
+    const y = try rowOf(&s, "Some bold words.");
+    mouse(&s, .press, 8, y);
+    mouse(&s, .drag, 11, y);
+    mouse(&s, .release, 11, y);
+    // What is marked, wherever the click is.
+    rightClick(&s, 30, s.app.input_area.y);
+    try testing.expectEqualStrings("bold", s.h.copied.items);
+    try testing.expectEqualStrings("", s.app.input.text());
+    try testing.expect(s.app.selection == null);
+    // The message as it was written.
+    rightClick(&s, 30, y);
+    try testing.expectEqualStrings("Some **bold** words.", s.h.copied.items);
+    try s.h.expectVisible("Copied the message");
+    rightClick(&s, 30, try rowOf(&s, "> go"));
+    try testing.expectEqualStrings("go", s.h.copied.items);
+    // Nothing is below the last message.
+    rightClick(&s, 30, y + 3);
+    try testing.expectEqualStrings("go", s.h.copied.items);
+    rightClick(&s, 30, s.app.input_area.y);
+    try testing.expectEqualStrings("pasted", s.app.input.text());
+    // Marked in the input it is copied once, and then pasted again.
+    s.app.input.selectAll();
+    rightClick(&s, 30, s.app.input_area.y);
+    try testing.expectEqualStrings("pasted", s.h.copied.items);
+    rightClick(&s, 30, s.app.input_area.y);
+    try testing.expectEqualStrings("pastedpasted", s.app.input.text());
+}
+
+test "a click shows and hides the rest" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show, calls("list_files", "{}"), answer("Done.") });
+    defer s.deinit();
+    for (0..8) |i| {
+        var name: [8]u8 = undefined;
+        try s.tmp.dir.writeFile(testing.io, .{ .sub_path = try std.fmt.bufPrint(&name, "file{d}", .{i}), .data = "" });
+    }
+    try s.say("go");
+    try s.h.expectNotVisible("file7");
+    click(&s, 9, try rowOf(&s, "● List"));
+    try s.h.expectVisible("file7");
+    try s.h.expectNotVisible("I should look.");
+    click(&s, 9, try rowOf(&s, "Thought for"));
+    try s.h.expectVisible("I should look.");
+    click(&s, 9, try rowOf(&s, "Thought for"));
+    try s.h.expectNotVisible("I should look.");
+    // A click that takes a mark away does only that.
+    const y = try rowOf(&s, "● List");
+    mouse(&s, .press, 3, y);
+    mouse(&s, .drag, 6, y);
+    mouse(&s, .release, 6, y);
+    click(&s, 9, y);
+    try testing.expect(s.app.selection == null);
+    try s.h.expectVisible("file7");
+    click(&s, 9, y);
+    try s.h.expectNotVisible("file7");
+    // The key is for all of them again.
+    click(&s, 9, y);
+    _ = s.h.pressWith(.{ .char = 'o' }, .{ .ctrl = true });
+    try s.h.expectVisible("file7");
+    try s.h.expectVisible("I should look.");
+}
+
+test "a click chooses" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show, tags, show, tags, show, calls("bash", "{\"command\":\"touch made\"}"), answer("Done.") });
+    defer s.deinit();
+    try s.h.send("/mo");
+    click(&s, 5, try rowOf(&s, "Choose the model"));
+    try s.settle();
+    try testing.expect(s.app.picker == .model);
+    click(&s, 5, try rowOf(&s, "  big"));
+    try s.settle();
+    try testing.expect(s.app.picker == null);
+    try testing.expectEqualStrings("big", s.app.config.model);
+
+    s.app.guard_ms = 100;
+    try s.say("go");
+    const yes = try rowOf(&s, "1. Yes");
+    click(&s, 9, yes);
+    try testing.expect(s.app.phase == .approving);
+    try testing.io.sleep(.fromMilliseconds(150), .awake);
+    // The question itself is not an answer.
+    click(&s, 9, yes - 1);
+    try testing.expect(s.app.phase == .approving);
+    click(&s, 9, yes);
+    try s.settle();
+    _ = try s.file("made");
+    try s.h.expectVisible("● Done.");
+}
+
+test "a click goes to the end" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show, answer("top" ++ "\\n\\nline" ** 60 ++ "\\n\\nbottom") });
+    defer s.deinit();
+    try s.say("go");
+    try s.h.expectVisible("bottom");
+    _ = s.h.press(.page_up);
+    click(&s, 75, try rowOf(&s, "more below"));
+    try s.h.expectVisible("bottom");
+    try testing.expect(s.app.scroll == null);
+}
+
 test "marking more than fits on the screen" {
     var s: Setup = undefined;
     try s.init(&.{ tags, show, answer("top" ++ "\\n\\nline" ** 150 ++ "\\n\\nbottom") });
@@ -858,6 +978,61 @@ test "Google" {
     try expectContains(s.lastRequest(),
         \\{"type":"thought","signature":"SIGNED","summary":[{"type":"text","text":"I should look."}]},{"type":"function_call","id":"f1","name":"read_file","arguments":{"path":"a.txt"}},{"type":"function_result","name":"read_file","call_id":"f1","result":[{"type":"text","text":"1\tone\n"}]}]
     );
+}
+
+test "a provider with the Chat Completions API" {
+    var s: Setup = undefined;
+    const models: FakeServer.Reply = .{ .body = "{\"data\":[{\"id\":\"old\",\"created\":1},{\"id\":\"new\",\"created\":2,\"context_length\":100000,\"max_completion_tokens\":90000},{\"id\":\"whisper\",\"created\":3}]}" };
+    const call = events(&.{
+        \\{"choices":[{"delta":{"role":"assistant","content":"","reasoning_content":"I should look."},"finish_reason":null}],"usage":null}
+        ,
+        \\{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_file","arguments":""}}]},"finish_reason":null}]}
+        ,
+        \\{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"a.txt\"}"}}]},"finish_reason":null}]}
+        ,
+        \\{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+        ,
+        \\{"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":5}}
+        ,
+        "[DONE]",
+    });
+    // Not all of them say that this was all.
+    const done = events(&.{
+        \\{"choices":[{"delta":{"content":"All good."},"finish_reason":"stop"}],"usage":{"prompt_tokens":60,"completion_tokens":6}}
+    });
+    const refused: FakeServer.Reply = .{ .status = "401 Unauthorized", .body = "{\"detail\":\"Invalid API Key\"}" };
+    try s.initWith(&.{ models, call, done, refused }, using(.deepseek, ""));
+    defer s.deinit();
+    try s.h.expectVisible("new at DeepSeek");
+    try testing.expectEqual(2, s.app.models.len);
+    try s.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "one\n" });
+    try s.say("read it");
+    try s.h.expectVisible("● All good.");
+    try testing.expectEqual(66, s.app.context_used);
+    const asked = s.lastRequest();
+    try testing.expect(std.mem.startsWith(u8, asked, "POST /chat/completions "));
+    try expectContains(asked, "authorization: Bearer sk-secret\r\n");
+    try expectContains(asked, "{\"model\":\"new\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":25000,\"tools\":[{\"type\":\"function\",\"function\":{");
+    try expectContains(asked,
+        \\{"role":"assistant","content":"","reasoning_content":"I should look.","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]},{"role":"tool","tool_call_id":"c1","content":"1\tone\n"}]
+    );
+    try s.say("again");
+    try s.h.expectVisible("DeepSeek: Invalid API Key. The API key can be changed");
+    try s.say("/think");
+    try s.h.expectVisible("the model decides whether it thinks");
+}
+
+test "all providers are in the list" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show });
+    defer s.deinit();
+    try s.h.send("/settings\r");
+    try s.h.expectNotVisible("Baseten");
+    const y = try rowOf(&s, "❯ Ollama");
+    for (0..10) |_| _ = s.h.sendMouse(.{ .col = 5, .row = y, .button = .none, .action = .scroll_down });
+    try s.h.expectVisible("❯ Baseten               needs an API key");
+    click(&s, 5, try rowOf(&s, "SambaNova"));
+    try s.h.expectVisible("API key for SambaNova");
 }
 
 test "a hosted conversation is summarized without its calls" {

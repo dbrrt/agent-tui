@@ -76,6 +76,8 @@ const Selection = struct {
     to: ?Point = null,
     /// The button is still down.
     dragging: bool = true,
+    /// The press took another mark away, and does nothing else.
+    unmarks: bool = false,
 
     /// A row of the whole transcript, and a column of its area.
     const Point = struct { row: usize, column: u16 };
@@ -102,6 +104,22 @@ const Selection = struct {
         while (end > start and std.mem.eql(u8, buf.getCell(area.x + end - 1, y).bytes(), " ")) end -= 1;
         return .{ start, @max(start, end) };
     }
+};
+
+/// Rows on the screen that a click chooses from, as they were last drawn.
+const Choices = struct {
+    of: Of = .none,
+    area: Rect = .{},
+    /// The choice in the first row.
+    first: usize = 0,
+
+    const Of = union(enum) {
+        none,
+        /// The call that waits for an answer.
+        approval: usize,
+        picker: Picker,
+        commands,
+    };
 };
 
 pub const Mode = enum {
@@ -206,6 +224,7 @@ pub const App = struct {
     scroll: ?usize = null,
     transcript_area: Rect = .{},
     selection: ?Selection = null,
+    choices: Choices = .{},
     /// What was copied last. The terminal reads it after `update`.
     copied: std.ArrayList(u8) = .empty,
     /// Shown for a moment in the footer.
@@ -318,10 +337,7 @@ pub const App = struct {
         if (event == .tick) self.ticks += 1;
         const cmd: Cmd = switch (event) {
             .key => |key| try self.handleKey(key),
-            .mouse => |mouse| blk: {
-                self.handleMouse(mouse);
-                break :blk .none;
-            },
+            .mouse => |mouse| try self.handleMouse(mouse),
             .paste => |text| blk: {
                 if (self.phase == .approving) break :blk .none;
                 if (self.entering != null) try self.pasteKey(text) else try self.insertPasted(text);
@@ -333,7 +349,7 @@ pub const App = struct {
         return cmd;
     }
 
-    fn handleMouse(self: *App, mouse: zui.MouseEvent) void {
+    fn handleMouse(self: *App, mouse: zui.MouseEvent) !Cmd {
         const area = self.transcript_area;
         const last = self.total_rows -| area.height;
         if (self.selection) |*selection| if (selection.dragging) {
@@ -342,27 +358,143 @@ pub const App = struct {
                 if (mouse.row < area.y) self.scrollBy(-1) else if (mouse.row >= area.bottom()) self.scrollBy(1);
                 const to = self.pointAt(mouse);
                 if (selection.to != null or !std.meta.eql(to, selection.from)) selection.to = to;
-                return;
+                return .none;
             }
             if (mouse.button != .none) {
                 selection.dragging = false;
+                const from, const clicked = .{ selection.from, selection.to == null and !selection.unmarks };
                 if (selection.to == null) self.selection = null;
-                if (mouse.action == .release) return;
+                if (mouse.action == .release) {
+                    if (clicked) self.toggleAt(from.row);
+                    return .none;
+                }
             }
         };
+        if (mouse.action == .press) self.quit_armed_ms = null;
+        if (mouse.button == .right and mouse.action == .press) return self.handleRightClick(mouse);
+        if (self.picker != null and self.choiceAt(mouse) != null) if (mouse.scrolled(self.picked, self.pickerRows() -| 1)) |to| {
+            self.picked = to;
+            self.forgetting = null;
+            return .none;
+        };
+        if (mouse.isLeft(.press)) if (self.choiceAt(mouse)) |i| return self.choose(i);
         const has_input = self.phase != .approving and self.picker == null;
         // A question may take its place before the button is released.
         if (!has_input) self.input.dragging = false;
         // The margin next to it counts too.
         if (!self.input.dragging and mouse.row >= area.y and mouse.row < area.bottom()) {
-            if (mouse.scrolled(self.scroll orelse last, last)) |to| return self.scrollTo(to);
-            if (!mouse.isLeft(.press)) return;
+            if (mouse.scrolled(self.scroll orelse last, last)) |to| {
+                self.scrollTo(to);
+                return .none;
+            }
+            if (!mouse.isLeft(.press)) return .none;
+            if (self.scroll != null and mouse.row == area.bottom() - 1 and mouse.col < area.right() and mouse.col >= area.right() -| zui.text.width(more_below)) {
+                self.scroll = null;
+                return .none;
+            }
+            const marked = if (self.selection) |selection| selection.to != null else false;
+            const unmarks = marked or self.input.selected().len > 0;
             self.input.anchor = null;
-            self.selection = .{ .from = self.pointAt(mouse) };
+            self.selection = .{ .from = self.pointAt(mouse), .unmarks = unmarks };
         } else if (has_input) {
             if (mouse.action == .press) self.selection = null;
             _ = self.input.handleMouse(mouse, self.input_area);
         }
+        return .none;
+    }
+
+    /// Copies what is marked. With nothing marked it copies the message below
+    /// the mouse, or pastes into the input.
+    fn handleRightClick(self: *App, mouse: zui.MouseEvent) !Cmd {
+        const marked = try self.copyMarked();
+        self.input.anchor = null;
+        self.input.dragging = false;
+        if (marked) |cmd| return cmd;
+        const area = self.transcript_area;
+        if (mouse.row >= area.y and mouse.row < area.bottom()) {
+            const at = self.entryAt(self.pointAt(mouse).row) orelse return .none;
+            const entry = self.chat.entries.items[at.entry];
+            const text = std.mem.trim(u8, entry.shown orelse entry.text.items, " \n");
+            if (text.len > 0) return self.copy(text, if (entry.kind == .tool) "Copied the result" else "Copied the message");
+            const rest = if (entry.kind != .tool) std.mem.trim(u8, entry.thinking.items, " \n") else if (entry.diff.len > 0) entry.diff else entry.subject;
+            if (rest.len > 0) return self.copy(rest, "Copied");
+        } else if (self.phase == .approving) {
+            return .none;
+        } else if (self.entering != null) {
+            try self.pasteKeyFromClipboard();
+        } else if (self.picker == null and mouse.row + 1 >= self.input_area.y and mouse.row <= self.input_area.bottom()) {
+            // The border counts too.
+            try self.pasteClipboard();
+        }
+        return .none;
+    }
+
+    /// The entry at a row of the whole transcript, but not the gap below it.
+    fn entryAt(self: *App, row: usize) ?struct { entry: usize, first: usize } {
+        const options = self.transcriptOptions();
+        var first: usize = welcome_rows;
+        for (self.chat.entries.items, 0..) |*entry, i| {
+            const rows = transcript.measure(entry, self.transcript_area.width, options);
+            if (row >= first and row + 1 < first + rows) return .{ .entry = i, .first = first };
+            first += rows;
+        }
+        return null;
+    }
+
+    /// Shows or hides the rest of what was clicked, which stays in its place.
+    fn toggleAt(self: *App, row: usize) void {
+        const at = self.entryAt(row) orelse return;
+        const entry = &self.chat.entries.items[at.entry];
+        if (!transcript.isToggle(entry.*, row - at.first)) return;
+        const options = self.transcriptOptions();
+        const width = self.transcript_area.width;
+        const before = transcript.measure(entry, width, options);
+        entry.flipped = !entry.flipped;
+        if (transcript.measure(entry, width, options) == before) {
+            // There is nothing more to show.
+            entry.flipped = !entry.flipped;
+            return;
+        }
+        const top = self.scroll orelse self.total_rows -| self.transcript_area.height;
+        // Drawing goes back to following the end if this is past it.
+        self.scroll = if (top > at.first) at.first else top;
+    }
+
+    /// What a click can choose from now. A click may come before the screen
+    /// shows it.
+    fn choosing(self: *const App) Choices.Of {
+        if (self.phase == .approving) return .{ .approval = self.phase.approving.entry };
+        if (self.entering != null) return .none;
+        if (self.picker) |picker| return .{ .picker = picker };
+        var matching: [slash_commands.len]SlashCommand = undefined;
+        return if (self.matchingCommands(&matching).len > 0) .commands else .none;
+    }
+
+    fn choiceAt(self: *const App, mouse: zui.MouseEvent) ?usize {
+        const choices = self.choices;
+        if (choices.of == .none or !std.meta.eql(choices.of, self.choosing()) or !choices.area.contains(mouse.position())) return null;
+        return choices.first + (mouse.row - choices.area.y);
+    }
+
+    /// The same as going to the choice with the arrows and pressing enter.
+    fn choose(self: *App, i: usize) !Cmd {
+        self.selection = null;
+        switch (self.choices.of) {
+            .none => {},
+            // Like the key, it does not count right after the question came.
+            .approval => try self.handleApproval(.{ .code = .{ .char = '1' + @as(u21, @intCast(i)) } }),
+            .picker => |picker| if (i < self.pickerRows()) {
+                if (i != self.picked) self.forgetting = null;
+                self.picked = i;
+                try self.handlePickerKey(picker, .{ .code = .enter });
+            },
+            .commands => {
+                var matching: [slash_commands.len]SlashCommand = undefined;
+                const commands = self.matchingCommands(&matching);
+                if (i < commands.len) return self.runCommand(commands[i].name);
+            },
+        }
+        return .none;
     }
 
     /// Where the mouse is in the transcript, or what is nearest to it.
@@ -407,6 +539,7 @@ pub const App = struct {
         if (action == .@"suspend") return .pause;
         if (action == .expand) {
             self.expanded = !self.expanded;
+            for (self.chat.entries.items) |*entry| entry.flipped = false;
             self.scroll = null;
             return .none;
         }
@@ -747,6 +880,7 @@ pub const App = struct {
     }
 
     fn toggleThinking(self: *App) !void {
+        if (self.traits.thinks_by_itself) return self.say(.note, "With {s}, the model decides whether it thinks.", .{self.provider.name()});
         if (!self.traits.thinks) return self.say(.note, "This model does not think.", .{});
         if (self.traits.always_thinks) return self.say(.note, "This model always thinks.", .{});
         self.think = !self.think;
@@ -1012,6 +1146,12 @@ pub const App = struct {
         try self.key_input.paste(std.mem.trim(u8, text, " \t\r\n"));
     }
 
+    fn pasteKeyFromClipboard(self: *App) !void {
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
+        if (self.config.clipboard.read(scratch.allocator(), self.io)) |text| try self.pasteKey(text);
+    }
+
     fn handleEnteringKey(self: *App, kind: provider.Kind, key: Key) !void {
         if (key.is(.escape)) {
             self.stopConnecting();
@@ -1023,12 +1163,7 @@ pub const App = struct {
             if (!provider.isKey(text)) return self.say(.failure, "That is not an API key. It has only letters, digits and signs, without spaces.", .{});
             return self.connect(kind, text);
         }
-        if (self.config.keys.find(key) == .paste) {
-            var scratch: std.heap.ArenaAllocator = .init(self.gpa);
-            defer scratch.deinit();
-            if (self.config.clipboard.read(scratch.allocator(), self.io)) |text| try self.pasteKey(text);
-            return;
-        }
+        if (self.config.keys.find(key) == .paste) return self.pasteKeyFromClipboard();
         // What is checked is what is in the field.
         if (try self.key_input.handleKey(key)) self.stopConnecting();
     }
@@ -1412,6 +1547,7 @@ pub const App = struct {
     // --- Drawing ---
 
     pub fn view(self: *App, frame: *zui.Frame) void {
+        self.choices = .{};
         const area = frame.area.inner(.{ .horizontal = 1 });
         if (area.width < 10 or area.height < 6) return;
         const buf = frame.buffer;
@@ -1489,13 +1625,13 @@ pub const App = struct {
             for (from..to) |x| buf.getCell(area.x + @as(u16, @intCast(x)), y).style = self.theme.selection;
         };
         if (self.scroll != null and area.height > 0) {
-            const label = " ↓ more below ";
-            const width = zui.text.width(label);
-            _ = buf.setString(area.right() -| width, area.bottom() - 1, label, width, self.theme.selection);
+            const width = zui.text.width(more_below);
+            _ = buf.setString(area.right() -| width, area.bottom() - 1, more_below, width, self.theme.selection);
         }
     }
 
     const welcome_rows = 6;
+    const more_below = " ↓ more below ";
 
     fn transcriptOptions(self: *const App) transcript.Options {
         return .{ .theme = self.theme, .expanded = self.expanded, .expand_key = self.config.keys.name(.expand), .blink = self.ticks / 5 % 2 == 1 };
@@ -1601,6 +1737,7 @@ pub const App = struct {
         const accept_all = "Yes, and accept all edits in this project";
         const always = if (changes) withKey(&scratch, accept_all ++ " ({s})", self.config.keys.name(.mode), accept_all) else if (tool == null) "Yes, and do not ask again for this tool" else "Yes, and do not ask again for exactly this";
         const options: []const []const u8 = if (approval.repeatable) &.{ "Yes", always, "No, and say what to do instead (esc)" } else &.{ "Yes", "No, and say what to do instead (esc)" };
+        self.choices = .{ .of = .{ .approval = approval.entry }, .area = .init(inner.x, inner.y + 1, inner.width, @intCast(@min(options.len, inner.height - 1))) };
         for (options, 0..) |option, i| {
             if (i + 1 >= inner.height) return;
             const y = inner.y + 1 + @as(u16, @intCast(i));
@@ -1657,6 +1794,7 @@ pub const App = struct {
         }
         const rows = inner.height;
         const first = self.picked -| (rows - 1);
+        self.choices = .{ .of = .{ .picker = picker }, .area = .init(inner.x, inner.y, inner.width, @intCast(@min(count - first, rows))), .first = first };
         for (first..@min(count, first + rows)) |i| {
             const y = inner.y + @as(u16, @intCast(i - first));
             const style = if (i == self.picked) self.theme.accent else Style.default;
@@ -1747,6 +1885,7 @@ pub const App = struct {
         var matching: [slash_commands.len]SlashCommand = undefined;
         const commands = self.matchingCommands(&matching);
         if (commands.len > 0) {
+            self.choices = .{ .of = .commands, .area = .init(area.x, area.y, area.width, @intCast(@min(commands.len, area.height))) };
             for (commands, 0..) |command, i| {
                 const at = row(area, i) orelse return;
                 const style = if (i == self.picked) self.theme.accent else muted;
@@ -1765,8 +1904,8 @@ pub const App = struct {
 
         var scratch: [192]u8 = undefined;
         const percent = (self.context_used + self.bytes_since / 4) * 100 / self.contextLimit();
-        const right = std.fmt.bufPrint(&scratch, "{s} · context {d}%", .{
-            if (!self.traits.thinks) "no thinking" else if (self.think or self.traits.always_thinks) "thinking" else "thinking off",
+        const right = std.fmt.bufPrint(&scratch, "{s}context {d}%", .{
+            if (self.traits.thinks_by_itself) "" else if (!self.traits.thinks) "no thinking · " else if (self.think or self.traits.always_thinks) "thinking · " else "thinking off · ",
             percent,
         }) catch return;
         const right_width = zui.text.width(right);
@@ -1807,6 +1946,8 @@ pub const App = struct {
             .{ null, "up, down", "earlier messages" },
             .{ .scroll_up, "", "scroll up, as does the wheel" },
             .{ .scroll_down, "", "scroll down" },
+            .{ null, "click", "choose, or show and hide thoughts and results" },
+            .{ null, "right click", "copy what is marked or the message, or paste in the input" },
             .{ null, "drag", "mark text. With shift, most terminals do it themselves" },
             .{ .copy, "", "copy what is marked, or the last answer" },
             .{ .paste, "", "paste" },

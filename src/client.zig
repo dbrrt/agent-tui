@@ -4,6 +4,7 @@
 const std = @import("std");
 const anthropic = @import("anthropic.zig");
 const clean = @import("clean.zig");
+const compatible = @import("compatible.zig");
 const google = @import("google.zig");
 const ollama = @import("ollama.zig");
 const openai = @import("openai.zig");
@@ -82,13 +83,17 @@ fn refusal(arena: Allocator, server: Server, exchange: *Exchange) Refusal {
     const body = exchange.response.reader(&exchange.transfer).allocRemaining(arena, .limited(64 * 1024)) catch "";
     const parsed = std.json.parseFromSliceLeaky(Value, arena, body, .{}) catch .null;
     const reason: Value = if (parsed == .object) parsed.object.get("error") orelse .null else .null;
-    const message = if (reason == .string) reason.string else string(reason, "message");
+    var message = if (reason == .string) reason.string else string(reason, "message");
+    // Not all of them put it into an error.
+    for ([_][]const u8{ "message", "detail" }) |field| if (message.len == 0) {
+        message = string(parsed, field);
+    };
     const text = clean.plain(arena, message) catch "";
     const said = if (text.len > 0)
         std.fmt.allocPrint(arena, "{s}: {s}", .{ name, text }) catch "Out of memory."
     else
         std.fmt.allocPrint(arena, "{s} answered with status {d}.", .{ name, @intFromEnum(status) }) catch "Out of memory.";
-    const about_key = server.kind.needsKey() and (status == .unauthorized or status == .forbidden);
+    const about_key = server.kind.needsKey() and (status == .unauthorized or status == .forbidden or std.ascii.indexOfIgnoreCase(text, "incorrect api key") != null);
     return .{
         .text = if (about_key) std.fmt.allocPrint(arena, "{s}{s} The API key can be changed in /settings.", .{ said, if (std.mem.endsWith(u8, said, ".")) "" else "." }) catch said else said,
         .param = string(reason, "param"),
@@ -131,6 +136,7 @@ pub const Turn = struct {
 
     /// Parts of the reply that are not complete yet, for its `raw` form.
     blocks: std.ArrayList(Block) = .empty,
+    compatible: compatible.State = .{},
 
     // For when it is done.
     calls: std.ArrayList(tools.Call) = .empty,
@@ -235,7 +241,9 @@ pub const Turn = struct {
                 else => |e| return e,
             };
             if (try turn.read(scratch.allocator(), std.mem.trim(u8, line.written(), " \r"))) return;
-            if (ended) return error.EndOfStream;
+            if (!ended) continue;
+            if (turn.server.kind.isCompatible() and try compatible.end(turn, scratch.allocator())) return;
+            return error.EndOfStream;
         }
     }
 
@@ -249,12 +257,14 @@ pub const Turn = struct {
             return if (line.len == 0) false else error.UnexpectedToken;
         }
         const data = std.mem.trimStart(u8, line[field.len..], " ");
-        if (data.len == 0 or std.mem.eql(u8, data, "[DONE]")) return false;
+        if (data.len == 0) return false;
+        if (turn.server.kind.isCompatible()) return compatible.read(turn, scratch, data);
+        if (std.mem.eql(u8, data, "[DONE]")) return false;
         return switch (turn.server.kind) {
-            .ollama => unreachable,
             .anthropic => anthropic.read(turn, scratch, data),
             .openai => openai.read(turn, scratch, data),
             .google => google.read(turn, scratch, data),
+            else => unreachable,
         };
     }
 
@@ -325,6 +335,8 @@ pub const Traits = struct {
     thinks: bool = false,
     /// It cannot be told not to.
     always_thinks: bool = false,
+    /// Whether it does is not known, and not asked for.
+    thinks_by_itself: bool = false,
     has_tools: bool = false,
     /// The most tokens it takes, or 0 if that is not known.
     context: usize = 0,
@@ -378,6 +390,7 @@ pub const Lookup = struct {
             .anthropic => anthropic.find(lookup),
             .openai => openai.find(lookup),
             .google => google.find(lookup),
+            else => compatible.find(lookup),
         }) catch |err| {
             lookup.failure = explain(lookup.arena.allocator(), lookup.server, err);
         };

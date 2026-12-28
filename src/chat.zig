@@ -27,6 +27,8 @@ pub const Entry = struct {
     diff: []const u8 = "",
     state: State = .waiting,
 
+    /// Shows all of it while the others do not, or the other way round.
+    flipped: bool = false,
     /// Rows it takes, as last measured.
     measured: struct { width: u16 = 0, expanded: bool = false, bytes: usize = 0, state: State = .waiting, rows: usize = 0 } = .{},
 

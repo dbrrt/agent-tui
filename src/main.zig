@@ -12,9 +12,10 @@ const App = app_mod.App;
 const usage =
     \\Usage: agent-tui [--continue] [--model <name>] [--host <address>] [--context <tokens>]
     \\
-    \\A coding agent in your terminal, for models that run in Ollama or at
-    \\Anthropic, OpenAI or Google. It works on the current directory. Type
-    \\/settings to choose the provider and set an API key.
+    \\A coding agent in your terminal, for models that run in Ollama or at one
+    \\of 24 other providers, such as Anthropic, OpenAI and Google. It works on
+    \\the current directory. Type /settings to choose the provider and set an
+    \\API key.
     \\
     \\  -h, --help            Show this help
     \\  --version             Show the version
@@ -161,6 +162,7 @@ test {
     _ = mcp;
     _ = settings_mod;
     _ = @import("client.zig");
+    _ = @import("compatible.zig");
     _ = @import("provider.zig");
     _ = @import("chat.zig");
     _ = @import("store.zig");

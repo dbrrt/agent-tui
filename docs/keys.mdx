@@ -23,15 +23,27 @@ icon: keyboard
 | `ctrl-c` | Copy what is marked. Otherwise stop the model or clear the input, and quit if pressed twice |
 | `ctrl-d` | Quit, when the input is empty |
 
-The mouse wheel scrolls too.
+## Mouse
+
+| Mouse | Action |
+| --- | --- |
+| Click a choice | Take it: a command after `/`, a row of a list, or the answer to a question |
+| Click a call or `Thought for …` | Show or hide the rest of it. `ctrl-o` does it for all of them |
+| Click in the input | Move the cursor there |
+| Click `↓ more below` | Go to the end |
+| Drag | Mark text |
+| Right click | Copy what is marked. With nothing marked, copy the message or result below the mouse, or paste if it is in the input |
+| Wheel | Scroll, also in a list |
+
+A click does not answer a question that has only just appeared.
 
 ## Copy and paste
 
-Drag with the mouse to mark text in the conversation or in the input, then press `ctrl-c` or `alt-c`. Past the edge of the conversation it scrolls, and the wheel works while you drag. Text from the conversation is copied as it is on the screen, so a long line that was wrapped has line breaks in it. `/copy` takes the whole last answer as the model wrote it.
+Drag with the mouse to mark text in the conversation or in the input, then right click, or press `ctrl-c` or `alt-c`. Past the edge of the conversation it scrolls, and the wheel works while you drag. Text from the conversation is copied as it is on the screen, so a long line that was wrapped has line breaks in it. `/copy` takes the whole last answer as the model wrote it.
 
 Copying goes through the terminal, which also works over SSH, and through the desktop with `wl-copy`, `xclip`, `xsel` or `pbcopy`. `ctrl-v` needs the matching `wl-paste`, `xclip`, `xsel` or `pbpaste`. Without them it pastes what you last copied in agent-tui, and the paste key of the terminal still works.
 
-With `shift` held down, most terminals mark text themselves.
+With `shift` held down, most terminals mark text themselves, and show their own menu on a right click.
 
 ## Change the keys
 

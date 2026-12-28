@@ -1,6 +1,6 @@
 ---
 title: Providers
-description: Use Claude, GPT or Gemini with an API key instead of Ollama.
+description: Use one of 24 companies with an API key instead of Ollama.
 icon: cloud
 ---
 
@@ -12,8 +12,29 @@ Type `/settings` to choose who runs the model:
 | Anthropic | Claude | [platform.claude.com](https://platform.claude.com/settings/keys) |
 | OpenAI | GPT | [platform.openai.com](https://platform.openai.com/api-keys) |
 | Google | Gemini | [aistudio.google.com](https://aistudio.google.com/apikey) |
+| xAI | Grok | [console.x.ai](https://console.x.ai) |
+| Mistral | Mistral | [console.mistral.ai](https://console.mistral.ai/api-keys) |
+| DeepSeek | DeepSeek | [platform.deepseek.com](https://platform.deepseek.com/api_keys) |
+| Alibaba Cloud | Qwen | [modelstudio.console.alibabacloud.com](https://modelstudio.console.alibabacloud.com) |
+| Moonshot AI | Kimi | [platform.kimi.ai](https://platform.kimi.ai/console/api-keys) |
+| Z.ai | GLM | [z.ai](https://z.ai/manage-apikey/apikey-list) |
+| MiniMax | MiniMax | [platform.minimax.io](https://platform.minimax.io/console/keys) |
+| Cohere | Command | [dashboard.cohere.com](https://dashboard.cohere.com/api-keys) |
+| OpenRouter | Those of most other providers | [openrouter.ai](https://openrouter.ai/settings/keys) |
+| Vercel AI Gateway | Those of most other providers | [vercel.com](https://vercel.com/ai-gateway) |
+| Hugging Face | Open models, run by several companies | [huggingface.co](https://huggingface.co/settings/tokens) |
+| Groq | Open models | [console.groq.com](https://console.groq.com/keys) |
+| Cerebras | Open models | [cloud.cerebras.ai](https://cloud.cerebras.ai) |
+| Together AI | Open models | [api.together.ai](https://api.together.ai/settings/api-keys) |
+| Fireworks AI | Open models | [app.fireworks.ai](https://app.fireworks.ai/settings/users/api-keys) |
+| NVIDIA | Open models | [build.nvidia.com](https://build.nvidia.com/settings/api-keys) |
+| SambaNova | Open models | [cloud.sambanova.ai](https://cloud.sambanova.ai/apis) |
+| DeepInfra | Open models | [deepinfra.com](https://deepinfra.com/dash/keys) |
+| Nebius | Open models | [tokenfactory.nebius.com](https://tokenfactory.nebius.com) |
+| Novita AI | Open models | [novita.ai](https://novita.ai/settings/key-management) |
+| Baseten | Open models | [app.baseten.co](https://app.baseten.co/settings/api_keys) |
 
-`enter` uses a provider, and asks for an API key if it has none. The key is checked, and then you choose a model. If it does not work, the provider you had stays in use. `/model` changes the model later.
+`enter` uses a provider, and asks for an API key if it has none. The key is checked, and then you choose a model. If it does not work, the provider you had stays in use. Hugging Face, NVIDIA, SambaNova and Novita AI list their models for any key, so there a wrong one only shows with your first message. `/model` changes the model later, and `/model <name>` takes one without the list, which is long at some of them.
 
 `e` enters another key. `d`, pressed twice, removes it.
 
@@ -36,14 +57,18 @@ In `~/.config/agent-tui/settings.json`, or below `$XDG_CONFIG_HOME`. The file is
 }
 ```
 
-A key is only sent to its own provider.
+A key is only sent to its own provider. The names in the file are `ollama`, `anthropic`, `openai`, `google`, `xai`, `mistral`, `deepseek`, `qwen`, `moonshot`, `zai`, `minimax`, `cohere`, `openrouter`, `vercel`, `huggingface`, `groq`, `cerebras`, `together`, `fireworks`, `nvidia`, `sambanova`, `deepinfra`, `nebius`, `novita`, `baseten`.
+
+The key for Alibaba Cloud has to be from the international region. Azure, Amazon Bedrock and Google Vertex AI are not in the list, since they have an address for each account and other ways to sign in.
 
 ## Thinking
 
-Most of these models always think, so `alt-t` has no effect on them. Some Claude models can stop. What `ctrl-o` shows is a summary that the provider makes. OpenAI only gives it to verified organizations.
+Most models of Anthropic, OpenAI and Google always think, so `alt-t` has no effect on them. Some Claude models can stop. What `ctrl-o` shows is a summary that the provider makes. OpenAI only gives it to verified organizations.
 
 Claude models that only have the older kind of thinking, such as Claude Haiku 4.5, work without it.
 
+With the providers below Google in the table, the model decides whether it thinks. `ctrl-o` shows what they send of it.
+
 ## Context
 
-The conversation may take what the model allows, but at most 200000 tokens, since every request sends all of it. `--context` sets another limit.
+The conversation may take what the model allows, but at most 200000 tokens, since every request sends all of it. `--context` sets another limit. Where a provider does not say what a model allows, it is taken to be 128000.

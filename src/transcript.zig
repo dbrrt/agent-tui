@@ -76,8 +76,15 @@ const Pen = struct {
     }
 };
 
+fn optionsOf(entry: Entry, options: Options) Options {
+    var own = options;
+    own.expanded = options.expanded != entry.flipped;
+    return own;
+}
+
 /// Rows of an entry, with the empty one below it.
-pub fn measure(entry: *Entry, width: u16, options: Options) usize {
+pub fn measure(entry: *Entry, width: u16, general: Options) usize {
+    const options = optionsOf(entry.*, general);
     const bytes = entry.text.items.len + entry.thinking.items.len + entry.diff.len;
     const known = &entry.measured;
     if (known.width != width or known.expanded != options.expanded or known.bytes != bytes or known.state != entry.state) {
@@ -91,7 +98,7 @@ pub fn measure(entry: *Entry, width: u16, options: Options) usize {
 /// Draws an entry whose first `skip` rows are above `area`.
 pub fn render(entry: Entry, area: zui.Rect, skip: usize, buf: *zui.Buffer, options: Options) void {
     var pen: Pen = .{ .buf = buf, .area = area, .skip = skip };
-    draw(&pen, entry, options);
+    draw(&pen, entry, optionsOf(entry, options));
 }
 
 fn draw(pen: *Pen, entry: Entry, options: Options) void {
@@ -200,6 +207,15 @@ fn more(pen: *Pen, rows: usize, options: Options) void {
     var scratch: [128]u8 = undefined;
     var hint: [64]u8 = undefined;
     _ = pen.text(4, std.fmt.bufPrint(&scratch, "… +{d} {s}{s}", .{ rows, if (rows == 1) "row" else "rows", expandHint(&hint, options) }) catch unreachable, dim, 1);
+}
+
+/// Whether a click on this row of the entry shows or hides the rest of it.
+pub fn isToggle(entry: Entry, row: usize) bool {
+    return switch (entry.kind) {
+        .tool => true,
+        .assistant => row == 0 and std.mem.trim(u8, entry.thinking.items, " \n").len > 0,
+        else => false,
+    };
 }
 
 pub fn title(entry: Entry) []const u8 {
