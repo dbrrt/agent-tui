@@ -14,7 +14,11 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -26,6 +30,7 @@ jobs:
           case "$(uname -s)-$(uname -m)" in
             Linux-x86_64) triple=x86_64-linux ;;
             Linux-aarch64) triple=aarch64-linux ;;
+            Darwin-arm64) triple=aarch64-macos ;;
             *) echo "unsupported runner $(uname -s)-$(uname -m)" >&2; exit 1 ;;
           esac
           archive="zig-${triple}-${version}"
@@ -37,4 +42,5 @@ jobs:
       - run: zig build -Doptimize=ReleaseSafe
       - run: ./zig-out/bin/agent-tui --help
       - name: Build for macOS
+        if: runner.os == 'Linux'
         run: zig build -Dtarget=aarch64-macos --prefix "${RUNNER_TEMP}/macos"

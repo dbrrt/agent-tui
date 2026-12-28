@@ -193,12 +193,41 @@ fn runTool(arena: Allocator, io: Io, root: []const u8, call: Call) !Result {
         .write_file, .edit_file => blk: {
             const change = try plan(arena, io, root, call);
             if (std.fs.path.dirname(change.path)) |dir| try Io.Dir.cwd().createDirPath(io, dir);
-            try Io.Dir.cwd().writeFile(io, .{ .sub_path = change.path, .data = change.new });
+            try replaceFile(io, change);
             break :blk .{ .text = if (change.exists) "The file was changed." else "The file was created." };
         },
         .bash => try bash(arena, io, root, try parse(BashArgs, arena, call)),
     };
     return .{ .text = try clean.clipped(arena, try clean.plain(arena, result.text), max_result), .ok = result.ok };
+}
+
+/// Writes a file as a whole, so that there is never half of one.
+fn replaceFile(io: Io, change: Change) !void {
+    const cwd = Io.Dir.cwd();
+    const in_place: Io.Dir.WriteFileOptions = .{ .sub_path = change.path, .data = change.new };
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    var path = change.path;
+    var permissions: Io.File.Permissions = .default_file;
+    if (change.exists) {
+        const stat = try cwd.statFile(io, change.path, .{});
+        // Its other names have to stay the same file.
+        if (stat.kind != .file or stat.nlink > 1) return cwd.writeFile(io, in_place);
+        // A new file would get around the protection of the old one.
+        try cwd.access(io, change.path, .{ .write = true });
+        // A link stays one.
+        path = buffer[0..try cwd.realPathFile(io, change.path, &buffer)];
+        permissions = stat.permissions;
+    }
+    var file = cwd.createFileAtomic(io, path, .{ .permissions = permissions, .replace = true }) catch |err| switch (err) {
+        // The file may be writable where its directory is not.
+        error.AccessDenied, error.PermissionDenied => return cwd.writeFile(io, in_place),
+        else => return err,
+    };
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, change.new);
+    // Those above are without what the umask takes away.
+    if (change.exists) try file.file.setPermissions(io, permissions);
+    try file.replace(io);
 }
 
 fn explain(arena: Allocator, err: anyerror) Allocator.Error![]const u8 {
@@ -345,7 +374,8 @@ fn matches(pattern: []const u8, name: []const u8) bool {
 fn search(arena: Allocator, io: Io, root: []const u8, args: SearchArgs) !Result {
     const path = try resolve(arena, root, args.path);
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{ "grep", "-rnIE", "--exclude-dir=.?*" });
+    // On macOS, `.?*` would also be `./src` and leave out everything.
+    try argv.appendSlice(arena, &.{ "grep", "-rnIE", "--exclude-dir=.[!./]*" });
     for (skipped_dirs) |dir| try argv.append(arena, try std.fmt.allocPrint(arena, "--exclude-dir={s}", .{dir}));
     // Shorter paths when it is in the project.
     const below = isBelow(root, path) and path.len > root.len + 1;
@@ -539,6 +569,32 @@ test "editing and writing" {
     try f.expect("read_file", "{\"path\":\"a.txt\"}", true, "1\tx = 2\n2\ty = 1\n");
     try f.expect("write_file", "{\"path\":\"new/deep/b.txt\",\"content\":\"hi\"}", true, "The file was created.");
     try f.expect("read_file", "{\"path\":\"new/deep/b.txt\"}", true, "1\thi\n");
+}
+
+test "a changed file keeps its permissions, and a link stays a link" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    const dir = f.tmp.dir;
+    const io = testing.io;
+    try f.write("run.sh", "one\n");
+    try dir.setFilePermissions(io, "run.sh", .fromMode(0o777), .{});
+    try dir.symLink(io, "run.sh", "link", .{});
+    try f.expect("edit_file", "{\"path\":\"link\",\"old_string\":\"one\",\"new_string\":\"two\"}", true, "The file was changed.");
+    try f.expect("read_file", "{\"path\":\"run.sh\"}", true, "1\ttwo\n");
+    try testing.expectEqual(0o777, @intFromEnum((try dir.statFile(io, "run.sh", .{})).permissions) & 0o777);
+    try testing.expectEqual(.sym_link, (try dir.statFile(io, "link", .{ .follow_symlinks = false })).kind);
+
+    // Both names of a file show the change.
+    try dir.hardLink("run.sh", dir, "other", io, .{});
+    try f.expect("write_file", "{\"path\":\"other\",\"content\":\"three\"}", true, "The file was changed.");
+    try f.expect("read_file", "{\"path\":\"run.sh\"}", true, "1\tthree\n");
+
+    try f.write("fixed", "one\n");
+    try dir.setFilePermissions(io, "fixed", .fromMode(0o444), .{});
+    try f.expect("write_file", "{\"path\":\"fixed\",\"content\":\"two\"}", false, "Permission denied.");
+    try f.expect("read_file", "{\"path\":\"fixed\"}", true, "1\tone\n");
+    // Nothing temporary is left.
+    try f.expect("list_files", "{}", true, "fixed\nlink\nother\nrun.sh");
 }
 
 test "listing and searching" {
