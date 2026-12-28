@@ -1314,3 +1314,154 @@ test "a hosted conversation is summarized without its calls" {
     try testing.expect(std.mem.indexOf(u8, s.lastRequest(), "SIGNED") == null);
     try expectContains(s.lastRequest(), "[Called read_file with {");
 }
+
+const with_claude: app_mod.Config = .{ .base = "", .root = "", .claude = "src/fake_claude.sh", .state = "state", .settings = .{ .provider = .claude_code } };
+
+fn heard(s: *Setup) ![]const u8 {
+    return s.file("heard");
+}
+
+test "Claude Code answers, and knows the conversation later" {
+    var s: Setup = undefined;
+    try s.initWith(&.{}, with_claude);
+    defer s.deinit();
+    try s.say("how is it?");
+    try s.h.expectVisible("● It is fine.");
+    try testing.expectEqual(100, s.app.context_used);
+    try testing.expectEqual(1000, s.app.traits.context);
+    try s.say("and now?");
+    // It is still the same one.
+    try testing.expectEqual(1, std.mem.count(u8, try heard(&s), "start "));
+    try expectContains(try heard(&s), "\"content\":\"and now?\"");
+    try s.restart(true);
+    try s.say("still?");
+    try expectContains(try heard(&s), "--resume s-1");
+    try expectContains(try heard(&s), "\"content\":\"still?\"");
+}
+
+test "Claude Code asks here before it does something" {
+    var s: Setup = undefined;
+    try s.initWith(&.{}, with_claude);
+    defer s.deinit();
+    try s.say("do run");
+    try s.h.expectVisible("● Bash echo hi");
+    try s.h.expectVisible("Run this command, without a sandbox?");
+    try testing.expect(std.mem.indexOf(u8, try heard(&s), "control_response") == null);
+    try s.h.send("2");
+    try s.settle();
+    try s.h.expectVisible("⎿ hi");
+    try s.h.expectVisible("● Done.");
+    try expectContains(try heard(&s), "\"behavior\":\"allow\",\"updatedInput\":{\"command\":\"echo hi\",\"description\":\"x\"}");
+    // It does not ask again for the same.
+    try s.say("do run");
+    try testing.expect(s.app.phase == .idle);
+    try testing.expectEqual(2, std.mem.count(u8, try heard(&s), "\"allow\""));
+    try s.say("do edit");
+    try s.h.expectVisible("● Edit a.txt");
+    try s.h.send("3");
+    try s.settle();
+    try testing.expect(s.app.phase == .idle);
+    try expectContains(try heard(&s), "\"interrupt\":true");
+    try s.h.expectNotVisible("error_during_execution");
+}
+
+test "Claude Code asks for two things at once" {
+    var s: Setup = undefined;
+    try s.initWith(&.{}, with_claude);
+    defer s.deinit();
+    try s.say("do two");
+    try s.waitVisible("● Bash echo two");
+    try s.h.send("1");
+    try s.settle();
+    try testing.expect(s.app.phase == .approving);
+    try s.h.send("1");
+    try s.settle();
+    try s.h.expectVisible("● Both done.");
+}
+
+test "Claude Code in plan mode and in auto mode" {
+    var s: Setup = undefined;
+    try s.initWith(&.{}, with_claude);
+    defer s.deinit();
+    s.app.mode = .plan;
+    try s.say("do run");
+    try s.h.expectVisible("● Not now.");
+    try expectContains(try heard(&s), "--permission-mode plan");
+    try s.say("do plan");
+    try s.h.expectVisible("Carry out this plan?");
+    try s.h.expectVisible("First this.");
+    try s.h.send("1");
+    try s.settle();
+    try testing.expectEqual(.ask, s.app.mode);
+    s.app.mode = .auto;
+    try s.say("do run");
+    try testing.expect(s.app.phase == .idle);
+    try testing.expect(std.mem.indexOf(u8, try heard(&s), "set_permission_mode") == null);
+    s.app.mode = .plan;
+    try s.say("hello");
+    try expectContains(try heard(&s), "{\"subtype\":\"set_permission_mode\",\"mode\":\"plan\"}");
+}
+
+test "Claude Code is stopped, or stops" {
+    var s: Setup = undefined;
+    try s.initWith(&.{}, with_claude);
+    defer s.deinit();
+    try s.h.send("do hang\r");
+    try s.waitVisible("● Wait");
+    _ = s.h.press(.escape);
+    try s.settle();
+    try testing.expect(s.app.agent == null);
+    try s.say("do die");
+    try s.waitVisible("Claude Code has stopped. out of luck");
+    // It gets all of it, as it may know nothing.
+    try s.say("again");
+    try expectContains(try heard(&s), "User: do hang");
+    try s.say("do lose");
+    try s.h.expectVisible("No conversation found");
+    try s.say("once more");
+    try s.h.expectVisible("● It is fine.");
+}
+
+test "from Claude Code to another provider and back" {
+    var s: Setup = undefined;
+    try s.initWith(&.{ tags, show, tags, show, answer("From tiny.") }, with_claude);
+    defer s.deinit();
+    try s.say("do run");
+    try s.h.send("1");
+    try s.settle();
+    try s.h.send("/settings\r");
+    for (0..4) |_| _ = s.h.press(.up);
+    try s.h.send("\r");
+    try s.settle();
+    try testing.expectEqual(.ollama, s.app.provider);
+    // The list of its models is open.
+    try s.h.send("\r");
+    try s.settle();
+    try s.say("and you?");
+    try s.h.expectVisible("● From tiny.");
+    // It is told what the other one did.
+    try expectContains(s.lastRequest(), "echo hi");
+    try expectContains(s.lastRequest(), "Done.");
+    try testing.expect(s.app.agent == null);
+    try s.h.send("/settings\r");
+    try s.h.expectVisible("with its own login");
+    for (0..4) |_| _ = s.h.press(.down);
+    try s.h.send("\r");
+    try s.settle();
+    try testing.expectEqual(.claude_code, s.app.provider);
+    try s.h.send("\r");
+    try s.settle();
+    try s.say("back");
+    try expectContains(try heard(&s), "Assistant: From tiny.");
+}
+
+test "Claude Code does not run where the sandbox is broken" {
+    var s: Setup = undefined;
+    var config = with_claude;
+    config.sandbox = .{ .broken = "There is no bwrap." };
+    try s.initWith(&.{}, config);
+    defer s.deinit();
+    try s.say("hello");
+    try s.h.expectVisible("There is no bwrap.");
+    try testing.expectError(error.FileNotFound, heard(&s));
+}

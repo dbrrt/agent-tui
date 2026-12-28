@@ -26,6 +26,8 @@ const Body = struct {
     context_used: usize = 0,
     start: usize = 0,
     summary: []const u8 = "",
+    /// What Claude Code calls its side of it.
+    agent: []const u8 = "",
     entries: []const Saved,
 };
 
@@ -104,6 +106,7 @@ pub fn save(gpa: Allocator, io: Io, dir: []const u8, id: []const u8, root: []con
         .context_used = context_used,
         .start = chat.start,
         .summary = chat.summary,
+        .agent = chat.agent,
         .entries = entries,
     }, .{}, &out.writer);
     try out.writer.writeByte('\n');
@@ -191,6 +194,7 @@ pub fn load(gpa: Allocator, io: Io, dir: []const u8, id: []const u8) !Loaded {
         }
     }
     chat.summary = try chat.arena.allocator().dupe(u8, body.summary);
+    chat.agent = try chat.arena.allocator().dupe(u8, body.agent);
     chat.start = @min(body.start, chat.entries.items.len);
     return .{ .chat = chat, .context_used = body.context_used };
 }

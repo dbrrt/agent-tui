@@ -12,6 +12,7 @@ A coding agent in your terminal, in the spirit of Claude Code. The model runs on
 
 - **You decide.** It shows the diff before it changes a file, and asks before it runs a command, until you turn that off with `shift-tab`. [Permissions](https://dbrrt.github.io/agent-tui/permissions)
 - **Commands in a sandbox.** On Linux they only write to the project, and only reach the domains you allow. [Sandbox](https://dbrrt.github.io/agent-tui/sandbox)
+- **Claude Code inside.** Choose it in `/settings` and it does the work with the login it has, in the sandbox, while you stay in this program. [Claude Code](https://dbrrt.github.io/agent-tui/claude-code)
 - **Any of 25 providers.** Ollama, Anthropic, OpenAI, Google, xAI, Mistral, DeepSeek, OpenRouter, Groq and more, chosen in `/settings`. `/model` changes the model, even while it works. [Providers](https://dbrrt.github.io/agent-tui/providers)
 - **Thoughts on show.** `ctrl-o` shows what a thinking model thinks, as it comes in.
 - **Conversations are kept.** Go on with an earlier one at any time. [Conversations](https://dbrrt.github.io/agent-tui/conversations)

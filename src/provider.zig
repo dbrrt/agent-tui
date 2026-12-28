@@ -16,6 +16,8 @@ pub const Kind = enum {
     anthropic,
     openai,
     google,
+    /// The program, with the login it has.
+    claude_code,
     // The rest have the Chat Completions API. First those with their own
     // models, then those that run or pass on the models of others.
     xai,
@@ -56,6 +58,7 @@ pub const Kind = enum {
             .anthropic => .{ .name = "Anthropic", .title = "Anthropic (Claude)", .base = "https://api.anthropic.com", .key_page = "https://platform.claude.com/settings/keys" },
             .openai => .{ .name = "OpenAI", .title = "OpenAI (GPT)", .base = "https://api.openai.com", .key_page = "https://platform.openai.com/api-keys" },
             .google => .{ .name = "Google", .title = "Google (Gemini)", .base = "https://generativelanguage.googleapis.com", .key_page = "https://aistudio.google.com/apikey" },
+            .claude_code => .{ .name = "Claude Code", .title = "Claude Code", .base = "", .key_page = "" },
             .xai => .{ .name = "xAI", .title = "xAI (Grok)", .base = "https://api.x.ai/v1", .key_page = "https://console.x.ai" },
             .mistral => .{ .name = "Mistral", .title = "Mistral", .base = "https://api.mistral.ai/v1", .key_page = "https://console.mistral.ai/api-keys" },
             .deepseek => .{ .name = "DeepSeek", .title = "DeepSeek", .base = "https://api.deepseek.com/v1", .key_page = "https://platform.deepseek.com/api_keys" },
@@ -89,7 +92,7 @@ pub const Kind = enum {
     }
 
     pub fn needsKey(self: Kind) bool {
-        return self != .ollama;
+        return self != .ollama and self != .claude_code;
     }
 
     pub fn keyPage(self: Kind) []const u8 {
@@ -99,7 +102,7 @@ pub const Kind = enum {
     /// Whether it has the Chat Completions API, and no file of its own.
     pub fn isCompatible(self: Kind) bool {
         return switch (self) {
-            .ollama, .anthropic, .openai, .google => false,
+            .ollama, .anthropic, .openai, .google, .claude_code => false,
             else => true,
         };
     }

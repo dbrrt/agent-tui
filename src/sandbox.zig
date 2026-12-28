@@ -189,12 +189,14 @@ pub const Options = struct {
     env: *const EnvMap,
     /// Where the home directory in the box is kept, or empty to forget it.
     home_store: []const u8 = "",
+    extra: Extra = .{},
 };
 
-/// More that one program needs.
+/// More that a program needs, for a box of its own.
 pub const Extra = struct {
     mounts: []const Mount = &.{},
     domains: []const []const u8 = &.{},
+    variables: []const []const u8 = &.{},
 };
 
 pub const Box = struct {
@@ -220,6 +222,8 @@ pub const Box = struct {
                 if (std.mem.eql(u8, known, name)) break true;
             } else for (box.options.config.variables) |known| {
                 if (std.mem.eql(u8, known, name)) break true;
+            } else for (box.options.extra.variables) |known| {
+                if (std.mem.eql(u8, known, name)) break true;
             } else std.mem.startsWith(u8, name, "LC_");
             if (wanted) try box.env.put(name, entry.value_ptr.*);
         }
@@ -235,7 +239,7 @@ pub const Box = struct {
         try Io.Dir.createDirAbsolute(box.io, dir, .fromMode(0o700));
         box.dir = dir;
         if (box.options.home_store.len > 0) _ = try Io.Dir.cwd().createDirPathStatus(box.io, box.options.home_store, .fromMode(0o700));
-        try box.proxy.start(box.io, try std.fs.path.join(arena, &.{ dir, "proxy" }), box.options.config.domains);
+        try box.proxy.start(box.io, try std.fs.path.join(arena, &.{ dir, "proxy" }), try std.mem.concat(arena, []const u8, &.{ box.options.config.domains, box.options.extra.domains }));
         box.proxy_runs = true;
     }
 
@@ -249,7 +253,7 @@ pub const Box = struct {
         const home = box.options.env.get("HOME") orelse "";
         if (box.options.root.len < 2 or (home.len > 1 and isWithin(home, box.options.root)))
             return "The sandbox cannot hide the home directory while it is the project. Start agent-tui in a directory below it";
-        const argv = try box.command(box.arena, &.{"true"}, .{});
+        const argv = try box.command(box.arena, &.{"true"});
         const result = std.process.run(box.arena, box.io, .{
             .argv = argv,
             .environ_map = &box.env,
@@ -270,7 +274,7 @@ pub const Box = struct {
 
     /// The arguments that run `argv` in the box. The environment to start it
     /// with is `env`.
-    pub fn command(box: *const Box, arena: Allocator, argv: []const []const u8, extra: Extra) ![]const []const u8 {
+    pub fn command(box: *const Box, arena: Allocator, argv: []const []const u8) ![]const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
         const add = struct {
             fn add(list: *std.ArrayList([]const u8), a: Allocator, words: []const []const u8) !void {
@@ -294,7 +298,7 @@ pub const Box = struct {
                 if (path.len > home.len and isWithin(path, home) and !isWithin(root, path) and box.exists(path)) try add(&out, arena, &.{ "--ro-bind", path, path });
             }
         }
-        for ([_][]const Mount{ box.options.config.mounts, extra.mounts }) |mounts| for (mounts) |mount| {
+        for ([_][]const Mount{ box.options.config.mounts, box.options.extra.mounts }) |mounts| for (mounts) |mount| {
             const dest = if (mount.dest.len > 0) mount.dest else mount.path;
             // Those that are not there are left out.
             try add(&out, arena, &.{ if (mount.writable) "--bind-try" else "--ro-bind-try", mount.path, dest });

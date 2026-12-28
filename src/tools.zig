@@ -396,7 +396,7 @@ fn bash(arena: Allocator, io: Io, root: []const u8, sandbox: Sandbox, args: Bash
     const seconds = std.math.clamp(args.timeout, 1, 600);
     // The outer shell joins both outputs in the order they were written.
     const plain = [_][]const u8{ "/bin/sh", "-c", "exec bash -c \"$1\" 2>&1", "sh", args.command };
-    const output = try spawn(arena, io, root, if (sandbox == .on) try sandbox.on.command(arena, &plain, .{}) else &plain, if (sandbox == .on) &sandbox.on.env else null, seconds);
+    const output = try spawn(arena, io, root, if (sandbox == .on) try sandbox.on.command(arena, &plain) else &plain, if (sandbox == .on) &sandbox.on.env else null, seconds);
     // Clipped here, so that the note at the end is kept.
     const text = try clean.clipped(arena, std.mem.trimEnd(u8, output.text, " \n"), max_result - 200);
     const gap = if (text.len > 0) "\n" else "";

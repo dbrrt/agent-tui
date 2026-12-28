@@ -77,7 +77,7 @@ fn runInSandbox(init: std.process.Init, argv: []const []const u8) !void {
         .off => fail("the sandbox is turned off in sandbox.json", .{}),
         .broken => |reason| fail("{s}.", .{reason}),
     };
-    var child = try std.process.spawn(init.io, .{ .argv = try box.command(arena, argv, .{}), .environ_map = &box.env });
+    var child = try std.process.spawn(init.io, .{ .argv = try box.command(arena, argv), .environ_map = &box.env });
     const term = try child.wait(init.io);
     sandbox.stop();
     std.process.exit(if (term == .exited) term.exited else 1);
@@ -214,6 +214,7 @@ test {
     _ = app_mod;
     _ = mcp;
     _ = settings_mod;
+    _ = @import("claude.zig");
     _ = sandbox_mod;
     _ = @import("sandbox_init.zig");
     _ = @import("client.zig");
