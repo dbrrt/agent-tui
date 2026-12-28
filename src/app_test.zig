@@ -177,6 +177,47 @@ test "typing on when a question appears does not answer it" {
     _ = try s.file("made");
 }
 
+test "auto mode asks for nothing" {
+    var s: Setup = undefined;
+    const outside = "{\"path\":\"../agent-tui-no-such-dir/x\"}";
+    try s.init(&.{ tags, show, calls("bash", "{\"command\":\"echo a >> made\"}"), calls("read_file", outside), calls("write_file", "{\"path\":\"new\",\"content\":\"x\"}"), answer("Done.") });
+    defer s.deinit();
+    for (0..3) |_| try s.h.send("\x1b[Z");
+    try testing.expect(s.app.mode == .auto);
+    try s.h.expectVisible("auto, nothing asks (shift+tab)");
+    try s.say("go");
+    try s.h.expectVisible("● Done.");
+    try testing.expectEqualStrings("a\n", try s.file("made"));
+    try testing.expectEqualStrings("x", try s.file("new"));
+    try s.h.send("\x1b[Z");
+    try testing.expect(s.app.mode == .ask);
+}
+
+test "shift-tab answers a question" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show, calls("write_file", "{\"path\":\"new\",\"content\":\"x\"}"), calls("bash", "{\"command\":\"echo a >> made\"}"), calls("bash", "{\"command\":\"echo b >> made\"}"), answer("Done.") });
+    defer s.deinit();
+    try s.say("go");
+    // An edit only turns on what its question says.
+    try s.h.expectVisible("accept all edits in this project (shift+tab)");
+    try s.h.send("\x1b[Z");
+    try s.settle();
+    try testing.expect(s.app.mode == .accept_edits);
+    try s.h.expectVisible("3. No, and say");
+    try s.h.expectVisible("4. Yes, and do not ask for anything from now on (shift+tab)");
+    // Not right after the question came.
+    s.app.guard_ms = 100;
+    s.app.phase.approving.ready_ms = std.math.maxInt(i64);
+    try s.h.send("\x1b[Z");
+    try testing.expect(s.app.phase == .approving and s.app.mode == .accept_edits);
+    try testing.io.sleep(.fromMilliseconds(150), .awake);
+    try s.h.send("\x1b[Z");
+    try s.settle();
+    try testing.expect(s.app.mode == .auto);
+    try testing.expectEqualStrings("a\nb\n", try s.file("made"));
+    try s.h.expectVisible("● Done.");
+}
+
 test "no stops the work and tells the model" {
     var s: Setup = undefined;
     try s.init(&.{ tags, show, calls("bash", "{\"command\":\"touch made\"}"), answer("Ok.") });

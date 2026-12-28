@@ -10,7 +10,7 @@ A coding agent in your terminal, in the spirit of Claude Code. The model runs on
 
 <img src="assets/edit.png" alt="A diff, and the question whether to make this change"/>
 
-- **You decide.** It shows the diff before it changes a file, and asks before it runs a command. [Permissions](https://dbrrt.github.io/agent-tui/permissions)
+- **You decide.** It shows the diff before it changes a file, and asks before it runs a command, until you turn that off with `shift-tab`. [Permissions](https://dbrrt.github.io/agent-tui/permissions)
 - **Any of 25 providers.** Ollama, Anthropic, OpenAI, Google, xAI, Mistral, DeepSeek, OpenRouter, Groq and more, chosen in `/settings`. [Providers](https://dbrrt.github.io/agent-tui/providers)
 - **Thoughts on show.** `ctrl-o` shows what a thinking model thinks, as it comes in.
 - **Conversations are kept.** Go on with an earlier one at any time. [Conversations](https://dbrrt.github.io/agent-tui/conversations)

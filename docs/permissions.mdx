@@ -4,6 +4,8 @@ description: What the model may do on its own, and when it has to ask.
 icon: shield-check
 ---
 
+In [auto mode](#modes) nothing asks. Otherwise:
+
 | Action | Permission |
 | --- | --- |
 | Read, list and search files in the project | Without asking |
@@ -22,13 +24,20 @@ What you allowed is forgotten when you quit, except which MCP servers may start.
 
 ## Modes
 
-`shift-tab` switches between three modes:
+`shift-tab` switches between four modes, in this order. The mode is shown below the input, and each start begins with the first one:
 
 | Mode | What it does |
 | --- | --- |
 | Ask before edits | Shows each diff and waits for your answer. This is the default |
 | Accept edits | Changes files in the project without asking. Shell commands still ask |
 | Plan only | The model can read and search, but has no tools to change files, run commands or call MCP servers |
+| Auto | Asks for nothing: files, also outside of the project, shell commands and MCP tools |
+
+While a question is open, `shift-tab` answers it with yes and changes the mode: to accept edits if it is about a file in the project, and otherwise to auto.
+
+<Warning>
+  In auto mode the model runs any command it wants, and what it reads may mislead it. Use it where nothing can be lost, such as in a container.
+</Warning>
 
 ## Tools
 

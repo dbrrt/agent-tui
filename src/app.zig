@@ -126,12 +126,15 @@ pub const Mode = enum {
     ask,
     accept_edits,
     plan,
+    /// Asks for nothing.
+    auto,
 
     fn next(self: Mode) Mode {
         return switch (self) {
             .ask => .accept_edits,
             .accept_edits => .plan,
-            .plan => .ask,
+            .plan => .auto,
+            .auto => .ask,
         };
     }
 };
@@ -1424,7 +1427,7 @@ pub const App = struct {
                 },
                 .diff => |diff| entry.diff = try self.chat.arena.allocator().dupe(u8, diff),
             };
-            const allowed = switch (access) {
+            const allowed = self.mode == .auto or switch (access) {
                 .read => true,
                 .edit => self.mode == .accept_edits,
                 .outside => self.allowed.contains(try callKey(arena, entry.call)),
@@ -1457,15 +1460,31 @@ pub const App = struct {
         self.bytes_since += result.len;
     }
 
+    const Answer = enum { yes, always, no, auto };
+
+    /// What the question can be answered with, in the order of the numbers.
+    fn approvalAnswers(self: *const App) []const Answer {
+        const approval = self.phase.approving;
+        const tool = self.chat.entries.items[approval.entry].call.tool();
+        const changes = tool == .write_file or tool == .edit_file;
+        // No keeps its number, so that no habit turns into a yes.
+        if (!approval.repeatable) return &.{ .yes, .no, .auto };
+        // For edits there is a mode that allows less.
+        return if (changes) &.{ .yes, .always, .no } else &.{ .yes, .always, .no, .auto };
+    }
+
     fn handleApproval(self: *App, key: Key) !void {
         const approval = &self.phase.approving;
-        const count: usize = if (approval.repeatable) 3 else 2;
+        const answers = self.approvalAnswers();
+        const count = answers.len;
         const time = self.now();
         if (time < approval.ready_ms and !key.is(.escape)) {
             approval.ready_ms = time + self.guard_ms;
             return;
         }
-        const answer: enum { yes, always, no } = answer: {
+        const answer: Answer = answer: {
+            // The last one, or to accept edits, as the question says.
+            if (self.config.keys.find(key) == .mode) break :answer if (answers[count - 1] == .auto) .auto else .always;
             if (key.is(.up)) {
                 approval.option = (approval.option + count - 1) % count;
                 return;
@@ -1476,8 +1495,7 @@ pub const App = struct {
             }
             if (key.is(.escape)) break :answer .no;
             const option = if (isPlainEnter(key)) approval.option else if (key.code == .char and key.mods == Key.Mods{} and key.code.char >= '1' and key.code.char < '1' + count) key.code.char - '1' else return;
-            if (option == 0) break :answer .yes;
-            break :answer if (option == 1 and approval.repeatable) .always else .no;
+            break :answer answers[option];
         };
         const i = approval.entry;
         const call = self.chat.entries.items[i].call;
@@ -1488,6 +1506,7 @@ pub const App = struct {
             try self.returnQueued();
             return;
         }
+        if (answer == .auto) self.mode = .auto;
         if (answer == .always) {
             if (call.tool() == .write_file or call.tool() == .edit_file) {
                 self.mode = .accept_edits;
@@ -1553,7 +1572,7 @@ pub const App = struct {
         const buf = frame.buffer;
 
         const panel_rows: u16 = switch (self.phase) {
-            .approving => 6,
+            .approving => @intCast(self.approvalAnswers().len + 3),
             else => if (self.entering != null) 5 else if (self.picker != null) @intCast(@min(self.pickerRows(), 10) + 3) else 0,
         };
         var input_view = self.input;
@@ -1582,6 +1601,7 @@ pub const App = struct {
                 .ask => self.theme.border,
                 .accept_edits => self.theme.warning,
                 .plan => self.theme.accent,
+                .auto => self.theme.danger,
             }, .padding = .symmetric(1, 0) };
             block.render(slots[3], buf);
             const inner = block.innerArea(slots[3]);
@@ -1736,7 +1756,18 @@ pub const App = struct {
         var scratch: [128]u8 = undefined;
         const accept_all = "Yes, and accept all edits in this project";
         const always = if (changes) withKey(&scratch, accept_all ++ " ({s})", self.config.keys.name(.mode), accept_all) else if (tool == null) "Yes, and do not ask again for this tool" else "Yes, and do not ask again for exactly this";
-        const options: []const []const u8 = if (approval.repeatable) &.{ "Yes", always, "No, and say what to do instead (esc)" } else &.{ "Yes", "No, and say what to do instead (esc)" };
+        var auto_scratch: [96]u8 = undefined;
+        const run_all = "Yes, and do not ask for anything from now on";
+        const automatic = withKey(&auto_scratch, run_all ++ " ({s})", self.config.keys.name(.mode), run_all);
+        var options_buffer: [4][]const u8 = undefined;
+        const answers = self.approvalAnswers();
+        for (answers, options_buffer[0..answers.len]) |each, *option| option.* = switch (each) {
+            .yes => "Yes",
+            .always => always,
+            .no => "No, and say what to do instead (esc)",
+            .auto => automatic,
+        };
+        const options = options_buffer[0..answers.len];
         self.choices = .{ .of = .{ .approval = approval.entry }, .area = .init(inner.x, inner.y + 1, inner.width, @intCast(@min(options.len, inner.height - 1))) };
         for (options, 0..) |option, i| {
             if (i + 1 >= inner.height) return;
@@ -1921,11 +1952,13 @@ pub const App = struct {
             .ask => withKey(&left_scratch, "{s} for shortcuts", keys.name(.help), "/help for shortcuts"),
             .accept_edits => withKey(&left_scratch, "⏵⏵ accept edits ({s})", keys.name(.mode), "⏵⏵ accept edits"),
             .plan => withKey(&left_scratch, "⏸ plan mode ({s})", keys.name(.mode), "⏸ plan mode"),
+            .auto => withKey(&left_scratch, "⏵⏵ auto, nothing asks ({s})", keys.name(.mode), "⏵⏵ auto, nothing asks"),
         };
         _ = buf.setString(line.x, line.y, left, line.width -| (right_width + 1), if (armed) self.theme.warning else if (informed) self.theme.success else switch (self.mode) {
             .ask => muted,
             .accept_edits => self.theme.warning,
             .plan => self.theme.accent,
+            .auto => self.theme.danger,
         });
     }
 
@@ -1940,7 +1973,7 @@ pub const App = struct {
             .{ null, "enter", "send, also while the model works" },
             .{ .newline, "", "new line, as does \\ before enter" },
             .{ null, "esc", "stop the model" },
-            .{ .mode, "", "ask before edits, accept edits, or plan only" },
+            .{ .mode, "", "ask, accept edits, plan only, or auto, which asks for nothing" },
             .{ .expand, "", "show thoughts and whole results" },
             .{ .think, "", "thinking on or off" },
             .{ null, "up, down", "earlier messages" },
