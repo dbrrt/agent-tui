@@ -275,6 +275,8 @@ pub const App = struct {
     agent_stopped: bool = false,
     /// It has begun to answer the last message.
     agent_answers: bool = false,
+    /// Another model was chosen while it was at work. It is not used again.
+    agent_outdated: bool = false,
 
     context_used: usize = 0,
     /// Bytes that went into the conversation since `context_used` was known.
@@ -891,7 +893,7 @@ pub const App = struct {
         self.clearInput();
 
         const command = slash_commands[id].name;
-        if (is(command, "/clear") or is(command, "/model")) self.stopAgent();
+        if (is(command, "/clear")) self.stopAgent();
         if (is(command, "/help")) {
             self.help = true;
         } else if (is(command, "/clear")) {
@@ -1172,7 +1174,8 @@ pub const App = struct {
         self.config.model = try arena.dupe(u8, lookup.model);
         self.traits = lookup.traits;
         if (self.looking_for != .traits) {
-            self.stopAgent();
+            // What it has begun it still ends.
+            if (self.phase == .agent or self.questions.items.len > 0) self.agent_outdated = true else self.stopAgent();
             self.provider = kind;
             // Ollama's models come and go, so none is remembered for it.
             self.accounts.set(kind, .{ .key = try arena.dupe(u8, lookup.server.key), .model = if (kind == .ollama) "" else self.config.model });
@@ -1831,6 +1834,7 @@ pub const App = struct {
         defer scratch.deinit();
         const arena = scratch.allocator();
         const text = if (self.chat.agent.len > 0) self.chat.last().?.text.items else try self.wholeConversation(arena);
+        if (self.agent_outdated) self.stopAgent();
         self.shareLogin();
         if (self.agent == null) {
             const refusal = try self.startAgent(arena);
@@ -1885,6 +1889,7 @@ pub const App = struct {
     fn stopAgent(self: *App) void {
         for (self.questions.items) |question| self.freeQuestion(question);
         self.questions.clearRetainingCapacity();
+        self.agent_outdated = false;
         const agent = self.agent orelse return;
         self.agent = null;
         agent.destroy();
@@ -1991,7 +1996,7 @@ pub const App = struct {
                 self.questions.clearRetainingCapacity();
                 try self.closeCalls("Interrupted. It may have been done in part.");
                 if (done.used > 0) self.context_used = done.used;
-                if (done.context > 0) self.traits.context = done.context;
+                if (done.context > 0 and !self.agent_outdated) self.traits.context = done.context;
                 self.bytes_since = 0;
                 self.unsaved = true;
                 self.shareLogin();

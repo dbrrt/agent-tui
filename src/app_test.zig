@@ -1455,6 +1455,36 @@ test "from Claude Code to another provider and back" {
     try expectContains(try heard(&s), "Assistant: From tiny.");
 }
 
+test "the model can be changed while Claude Code works" {
+    var s: Setup = undefined;
+    try s.initWith(&.{}, with_claude);
+    defer s.deinit();
+    // The question stays, and so does the one who asked it.
+    try s.h.send("do run\r/model opus\r");
+    try s.settle();
+    try testing.expectEqualStrings("opus", s.app.config.model);
+    try testing.expect(s.app.phase == .approving);
+    try s.h.send("1");
+    try s.settle();
+    try s.h.expectVisible("● Done.");
+    try testing.expect(std.mem.indexOf(u8, try heard(&s), "--model opus") == null);
+    try s.say("and now?");
+    try expectContains(try heard(&s), "--model opus");
+    try expectContains(try heard(&s), "--resume s-1");
+
+    try s.h.send("do hang\r");
+    try s.waitVisible("● Wait");
+    try s.h.send("/model haiku\r");
+    try s.waitLookup();
+    try testing.expectEqualStrings("haiku", s.app.config.model);
+    try testing.expect(s.app.phase == .agent);
+    try testing.expect(s.app.agent != null);
+    _ = s.h.press(.escape);
+    try s.settle();
+    try s.say("again");
+    try expectContains(try heard(&s), "--model haiku");
+}
+
 test "Claude Code does not run where the sandbox is broken" {
     var s: Setup = undefined;
     var config = with_claude;
