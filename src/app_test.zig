@@ -1,0 +1,318 @@
+const std = @import("std");
+const zui = @import("zui");
+const App = @import("app.zig").App;
+const FakeServer = @import("ollama.zig").FakeServer;
+const testing = std.testing;
+const Harness = zui.testing.Harness(App);
+
+const tags: FakeServer.Reply = .{ .body = "{\"models\":[{\"name\":\"tiny\"},{\"name\":\"big\"}]}" };
+const show: FakeServer.Reply = .{ .body = "{\"capabilities\":[\"tools\",\"thinking\"]}" };
+
+fn answer(comptime text: []const u8) FakeServer.Reply {
+    return .{ .body = "{\"message\":{\"content\":\"" ++ text ++ "\"},\"done\":false}\n{\"message\":{\"content\":\"\"},\"done\":true,\"prompt_eval_count\":100,\"eval_count\":10}\n" };
+}
+
+fn calls(comptime name: []const u8, comptime args: []const u8) FakeServer.Reply {
+    return .{ .body = "{\"message\":{\"thinking\":\"I should look.\",\"tool_calls\":[{\"function\":{\"name\":\"" ++ name ++ "\",\"arguments\":" ++ args ++ "}}]},\"done\":false}\n{\"done\":true,\"prompt_eval_count\":100,\"eval_count\":10}\n" };
+}
+
+/// An app in an empty project, with a server that gives these replies.
+const Setup = struct {
+    server: FakeServer,
+    tmp: testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    app: App,
+    h: Harness,
+
+    fn init(self: *Setup, replies: []const FakeServer.Reply) !void {
+        try self.server.start(replies);
+        self.tmp = testing.tmpDir(.{ .iterate = true });
+        self.arena = .init(testing.allocator);
+        const root = try self.tmp.dir.realPathFileAlloc(testing.io, ".", self.arena.allocator());
+        self.app = try .init(testing.allocator, testing.io, .{ .base = self.server.base, .root = root, .folder = "~/project" });
+        self.app.guard_ms = 0;
+        self.h = try .init(testing.allocator, &self.app, 80, 30);
+        try self.settle();
+    }
+
+    fn deinit(self: *Setup) void {
+        self.h.deinit();
+        self.app.deinit();
+        self.server.stop();
+        self.tmp.cleanup();
+        self.arena.deinit();
+    }
+
+    /// Waits until there is nothing to do but for the user.
+    fn settle(self: *Setup) !void {
+        for (0..2000) |_| {
+            _ = self.h.tick();
+            if (self.app.lookup == null and (self.app.phase == .idle or self.app.phase == .approving)) return;
+            try testing.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return error.TestTimedOut;
+    }
+
+    fn say(self: *Setup, text: []const u8) !void {
+        try self.h.send(text);
+        try self.h.send("\r");
+        try self.settle();
+    }
+
+    fn file(self: *Setup, name: []const u8) ![]const u8 {
+        return self.tmp.dir.readFileAlloc(testing.io, name, self.arena.allocator(), .limited(10_000));
+    }
+
+    fn lastRequest(self: *Setup) []const u8 {
+        return self.server.requests.items[self.server.requests.items.len - 1];
+    }
+};
+
+fn expectContains(text: []const u8, part: []const u8) !void {
+    errdefer std.debug.print("\n\"{s}\" is not in:\n{s}\n", .{ part, text });
+    try testing.expect(std.mem.indexOf(u8, text, part) != null);
+}
+
+test "a question and its answer" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show, answer("It is **fine**.") });
+    defer s.deinit();
+    try s.h.expectVisible("tiny at http://127.0.0.1");
+    try s.say("how is it?");
+    try s.h.expectVisible("> how is it?");
+    try s.h.expectVisible("● It is fine.");
+    try expectContains(s.lastRequest(), "\"think\":true");
+    try expectContains(s.lastRequest(), "\"content\":\"how is it?\"");
+}
+
+test "a call that only reads runs without asking" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show, calls("read_file", "{\"path\":\"a.txt\"}"), answer("Done.") });
+    defer s.deinit();
+    try s.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "one\ntwo\n" });
+    try s.say("read it");
+    try s.h.expectVisible("● Read a.txt");
+    try s.h.expectVisible("⎿ 2 lines");
+    try s.h.expectVisible("● Done.");
+    try expectContains(s.lastRequest(), "\"content\":\"1\\tone\\n2\\ttwo\\n\"");
+    try expectContains(s.lastRequest(), "\"thinking\":\"I should look.\"");
+    try s.h.expectNotVisible("I should look.");
+    _ = s.h.pressWith(.{ .char = 'o' }, .{ .ctrl = true });
+    try s.h.expectVisible("I should look.");
+}
+
+test "a command waits for a yes" {
+    var s: Setup = undefined;
+    const touch = calls("bash", "{\"command\":\"echo made >> made; echo out\"}");
+    try s.init(&.{ tags, show, touch, touch, answer("Done.") });
+    defer s.deinit();
+    try s.say("go");
+    try s.h.expectVisible("Run this command?");
+    try s.h.expectVisible("● Bash echo made >> made; echo out");
+    try testing.expectError(error.FileNotFound, s.file("made"));
+    // Neither text nor a paste is an answer.
+    try s.h.send("yn ");
+    _ = s.h.paste("1");
+    try testing.expect(s.app.phase == .approving);
+    // The second one is the same, so it does not ask again.
+    try s.h.send("2");
+    try s.settle();
+    try testing.expectEqualStrings("made\nmade\n", try s.file("made"));
+    try s.h.expectVisible("⎿ out");
+    try s.h.expectVisible("● Done.");
+}
+
+test "typing on when a question appears does not answer it" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show, calls("bash", "{\"command\":\"touch made\"}"), answer("Done.") });
+    defer s.deinit();
+    s.app.guard_ms = 100;
+    try s.say("go");
+    try s.h.send("1\r1");
+    try testing.expect(s.app.phase == .approving);
+    try testing.io.sleep(.fromMilliseconds(150), .awake);
+    try s.h.send("1");
+    try s.settle();
+    _ = try s.file("made");
+}
+
+test "no stops the work and tells the model" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show, calls("bash", "{\"command\":\"touch made\"}"), answer("Ok.") });
+    defer s.deinit();
+    try s.say("go");
+    _ = s.h.press(.escape);
+    try testing.expect(s.app.phase == .idle);
+    try testing.expectError(error.FileNotFound, s.file("made"));
+    try s.say("leave it");
+    try expectContains(s.lastRequest(), "The user rejected this call.");
+    try s.h.expectVisible("● Ok.");
+}
+
+test "an edit shows its diff, and edits can be accepted from then on" {
+    var s: Setup = undefined;
+    try s.init(&.{
+        tags,
+        show,
+        calls("write_file", "{\"path\":\"a.txt\",\"content\":\"one\\n\"}"),
+        calls("edit_file", "{\"path\":\"a.txt\",\"old_string\":\"one\",\"new_string\":\"two\"}"),
+        calls("write_file", "{\"path\":\"../agent-tui-outside.txt\",\"content\":\"x\"}"),
+    });
+    defer s.deinit();
+    try s.say("go");
+    try s.h.expectVisible("Make this change?");
+    try s.h.expectVisible("+one");
+    try testing.expectError(error.FileNotFound, s.file("a.txt"));
+    try s.h.send("2");
+    try s.settle();
+    try testing.expectEqualStrings("two\n", try s.file("a.txt"));
+    // Outside of the project it still asks, and only about this one.
+    try testing.expect(s.app.phase == .approving);
+    try s.h.expectVisible("Make this change?");
+    try s.h.expectNotVisible("accept all edits");
+    try s.h.send("2");
+    try testing.expect(s.app.phase == .idle);
+}
+
+test "plan mode does not change anything" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show, calls("write_file", "{\"path\":\"a.txt\",\"content\":\"\"}"), answer("The plan.") });
+    defer s.deinit();
+    try s.h.send("\x1b[Z\x1b[Z");
+    try s.h.expectVisible("plan mode");
+    try s.say("go");
+    try testing.expectError(error.FileNotFound, s.file("a.txt"));
+    try s.h.expectVisible("● The plan.");
+    try testing.expect(std.mem.indexOf(u8, s.lastRequest(), "\"name\":\"write_file\",\"description\"") == null);
+}
+
+test "escape stops a reply, and what was queued comes back" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show, .{ .body = "{\"message\":{\"content\":\"Well\"},\"done\":false}\n", .hang = true } });
+    defer s.deinit();
+    try s.h.send("go\r");
+    for (0..1000) |_| {
+        _ = s.h.tick();
+        if (s.app.chat.last().?.text.items.len > 0) break;
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try s.h.expectVisible("● Well");
+    try s.h.expectVisible("esc to stop");
+    try s.h.send("and then\r");
+    try s.h.expectVisible("Next: and then");
+    _ = s.h.press(.escape);
+    try testing.expect(!s.app.isBusy());
+    try s.h.expectVisible("Interrupted.");
+    try testing.expectEqualStrings("and then", s.app.input.text());
+}
+
+test "a queued message is sent after the answer" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show, answer("First."), answer("Second.") });
+    defer s.deinit();
+    try s.h.send("one\rtwo\r");
+    try s.settle();
+    try s.h.expectVisible("● First.");
+    try s.h.expectVisible("> two");
+    try s.h.expectVisible("● Second.");
+}
+
+test "a full context is summarized, and the work goes on" {
+    var s: Setup = undefined;
+    const full: FakeServer.Reply = .{ .body = "{\"message\":{\"content\":\"Long.\"},\"done\":true,\"prompt_eval_count\":30000,\"eval_count\":10}\n" };
+    try s.init(&.{ tags, show, full, answer("THE SUMMARY"), answer("Short.") });
+    defer s.deinit();
+    try s.say("one");
+    try s.h.expectVisible("context 91%");
+    try s.say("two");
+    try s.h.expectVisible("with a summary");
+    try s.h.expectVisible("● Short.");
+    try expectContains(s.lastRequest(), "THE SUMMARY");
+    try testing.expect(std.mem.indexOf(u8, s.lastRequest(), "Long.") == null);
+}
+
+test "commands" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show, tags, show });
+    defer s.deinit();
+    try s.h.send("/mo");
+    try s.h.expectVisible("Choose the model");
+    try s.h.expectNotVisible("Start a new conversation");
+    try s.h.send("\r");
+    try s.settle();
+    try s.h.expectVisible("❯ tiny ✓");
+    _ = s.h.press(.down);
+    try s.h.expectVisible("❯ big");
+    _ = s.h.press(.escape);
+    try s.say("/think");
+    try s.h.expectVisible("thinking off");
+    try s.say("/nope");
+    try s.h.expectVisible("Unknown command: /nope");
+    try s.h.send("\x03");
+    try s.say("/clear");
+    try s.h.expectNotVisible("Unknown command");
+    try s.h.send("?");
+    try s.h.expectVisible("alt+enter");
+    try s.say("/exit");
+    try s.h.expectQuit();
+}
+
+test "writing a message" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show, answer("Hi.") });
+    defer s.deinit();
+    try s.h.send("one\\\rtwo\x1b\rthree");
+    try testing.expectEqualStrings("one\ntwo\nthree", s.app.input.text());
+    try s.h.expectVisible("│ > one");
+    try s.h.expectVisible("│   three");
+    try s.say("");
+    _ = s.h.press(.up);
+    try testing.expectEqualStrings("one\ntwo\nthree", s.app.input.text());
+    _ = s.h.press(.down);
+    try testing.expectEqualStrings("", s.app.input.text());
+    // Twice to quit, and a key in between starts over.
+    try s.h.send("\x03x\x03\x03");
+    try s.h.expectStillRunning();
+    try s.h.send("\x03");
+    try s.h.expectQuit();
+}
+
+test "scrolling, and any size" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show, answer("top" ++ "\\n\\nline" ** 60 ++ "\\n\\nbottom") });
+    defer s.deinit();
+    try s.say("go");
+    try s.h.expectVisible("bottom");
+    try s.h.expectNotVisible("top");
+    for (0..10) |_| {
+        _ = s.h.press(.page_up);
+        s.h.render();
+    }
+    try s.h.expectVisible("✻ agent-tui");
+    try s.h.expectVisible("● top");
+    try s.h.expectVisible("more below");
+    _ = s.h.sendMouse(.{ .col = 5, .row = 5, .button = .none, .action = .scroll_down });
+    try s.h.expectNotVisible("✻ agent-tui");
+    for (0..10) |_| _ = s.h.press(.page_down);
+    try s.h.expectVisible("bottom");
+    for ([_]u16{ 1, 2, 9, 12, 13, 25, 200 }) |width| for ([_]u16{ 1, 5, 6, 7, 9, 50 }) |height| {
+        _ = try s.h.resize(width, height);
+        s.h.render();
+        try s.h.send("?");
+        s.h.render();
+        try s.h.send("?");
+    };
+}
+
+test "a server that does not work" {
+    var s: Setup = undefined;
+    try s.init(&.{ .{ .status = "500 Internal Server Error", .body = "{\"error\":\"broken\"}" }, tags, show, answer("Hi.") });
+    defer s.deinit();
+    try s.h.expectVisible("✗ Ollama: broken");
+    try s.h.expectVisible("no model");
+    // It is asked again with the next message.
+    try s.say("hello");
+    try s.h.expectVisible("There is no model yet.");
+    try s.say("hello");
+    try s.h.expectVisible("● Hi.");
+}

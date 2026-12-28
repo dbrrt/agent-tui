@@ -1,0 +1,13 @@
+.{
+    .name = .agent_tui,
+    .version = "0.1.0",
+    .fingerprint = 0x36ade8bb1daf610a,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .zui = .{
+            .url = "git+https://github.com/dbrrt/zigtui.git#4c96b78a5553127d462416e343294b3deb181890",
+            .hash = "zui-1.0.0-ow_1MZ0cGgBWdn6JxuTVeyFahVuRATAFCh0RLTg8We_M",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
+}
