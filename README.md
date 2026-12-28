@@ -44,7 +44,21 @@ Everything else is behind a slash:
 
 ## Install
 
-You need [Zig 0.16.0](https://ziglang.org/download/), and either Ollama with a model that can call tools or an API key.
+You need either Ollama with a model that can call tools or an API key. This installs the [latest release](https://github.com/dbrrt/agent-tui/releases/latest) for Linux or macOS:
+
+```shell
+version=$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/dbrrt/agent-tui/releases/latest | sed 's|.*/v||')
+target=$(uname -sm | sed 's/Darwin \(.*\)/\1-macos/; s/Linux \(.*\)/\1-linux/; s/arm64/aarch64/')
+name="agent-tui-$version-$target"
+curl -fsSLO "https://github.com/dbrrt/agent-tui/releases/download/v$version/$name.tar.gz"
+tar -xzf "$name.tar.gz"
+mkdir -p ~/.local/bin
+install -m 755 "$name/agent-tui" ~/.local/bin/agent-tui
+```
+
+`~/.local/bin` has to be on your `PATH`. The [quickstart](https://dbrrt.github.io/agent-tui/quickstart) shows how to check the download.
+
+To build it yourself, you need [Zig 0.16.0](https://ziglang.org/download/):
 
 ```shell
 git clone https://github.com/dbrrt/agent-tui.git

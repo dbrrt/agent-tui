@@ -1,12 +1,43 @@
 ---
 title: Quickstart
-description: Build agent-tui, start it in a project and ask for a change.
+description: Install agent-tui, start it in a project and ask for a change.
 icon: rocket
 ---
 
 ## Install
 
-You need [Zig 0.16.0](https://ziglang.org/download/) and [Ollama](https://ollama.com), with a model that can call tools. An API key for [another provider](/providers) works instead of Ollama.
+You need [Ollama](https://ollama.com), with a model that can call tools. An API key for [another provider](/providers) works instead of Ollama.
+
+### From a release
+
+This downloads the [latest release](https://github.com/dbrrt/agent-tui/releases/latest) for Linux or macOS, on x86_64 or ARM64:
+
+```bash
+version=$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/dbrrt/agent-tui/releases/latest | sed 's|.*/v||')
+target=$(uname -sm | sed 's/Darwin \(.*\)/\1-macos/; s/Linux \(.*\)/\1-linux/; s/arm64/aarch64/')
+name="agent-tui-$version-$target"
+curl -fsSLO "https://github.com/dbrrt/agent-tui/releases/download/v$version/$name.tar.gz"
+```
+
+To check the download, compare it with the checksums of the release. On Linux without `shasum`, use `sha256sum -c`:
+
+```bash
+curl -fsSL "https://github.com/dbrrt/agent-tui/releases/download/v$version/SHA256SUMS" | grep "$name.tar.gz" | shasum -a 256 -c
+```
+
+Then unpack it and copy the program to a folder on your `PATH`:
+
+```bash
+tar -xzf "$name.tar.gz"
+mkdir -p ~/.local/bin
+install -m 755 "$name/agent-tui" ~/.local/bin/agent-tui
+```
+
+`agent-tui --version` shows the version. To update, run the same commands again.
+
+### From source
+
+You need [Zig 0.16.0](https://ziglang.org/download/).
 
 ```bash
 git clone https://github.com/dbrrt/agent-tui.git
