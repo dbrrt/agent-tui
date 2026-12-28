@@ -129,7 +129,8 @@ pub const App = struct {
 
     rounds: usize = 0,
     started_ms: i64 = 0,
-    reply_started_ms: i64 = 0,
+    /// When the first thought of this reply came in.
+    thinking_since_ms: ?i64 = null,
     ticks: usize = 0,
     context_used: usize = 0,
     /// Bytes that went into the conversation since `context_used` was known.
@@ -565,7 +566,7 @@ pub const App = struct {
             .tools = if (self.has_tools) tools.schemas(self.mode == .plan) else null,
             .summarize = summarize,
         });
-        self.reply_started_ms = self.now();
+        self.thinking_since_ms = null;
         return .start(self.gpa, self.io, self.config.base, body);
     }
 
@@ -575,6 +576,8 @@ pub const App = struct {
             \\You are a coding agent in a terminal. You help with the software project in the working directory.
             \\
             \\- Use the tools to find out how things are. Do not guess what is in a file.
+            \\- Use list_files, search and read_file to look around, not ls, find, grep or cat in bash. The user has to approve each command.
+            \\- Give paths relative to the working directory.
             \\- Read a file before you change it, and follow the style of the code around it.
             \\- Do what was asked and nothing more. When it is done, check it, for example with the tests.
             \\- If a call fails, read why, and do not repeat it unchanged. If the user rejects one, do not look for a way around it.
@@ -620,8 +623,13 @@ pub const App = struct {
     fn receive(self: *App, turn: *ollama.Turn) !void {
         const entry = self.chat.last().?;
         try turn.take(self.chat.arena.allocator(), &entry.thinking, &entry.text);
-        if (entry.thinking_ms == 0 and entry.thinking.items.len > 0 and (entry.text.items.len > 0 or turn.isDone()))
-            entry.thinking_ms = @max(self.now() - self.reply_started_ms, 1);
+        if (entry.thinking.items.len > 0 and self.thinking_since_ms == null) self.thinking_since_ms = self.now();
+        if (entry.text.items.len > 0 or turn.isDone()) self.endThinking(entry);
+    }
+
+    fn endThinking(self: *App, entry: *Entry) void {
+        const since = self.thinking_since_ms orelse return;
+        if (entry.thinking_ms == 0) entry.thinking_ms = @max(self.now() - since, 1);
     }
 
     fn finishReply(self: *App, turn: *ollama.Turn) !void {
@@ -764,10 +772,7 @@ pub const App = struct {
         if (was_reply) try self.receive(self.phase.replying);
         self.stopWork();
         try self.closeCalls("Interrupted by the user. It may have been done in part.");
-        if (was_reply) {
-            const entry = self.chat.last().?;
-            if (entry.thinking_ms == 0) entry.thinking_ms = @max(self.now() - self.reply_started_ms, 1);
-        }
+        if (was_reply) self.endThinking(self.chat.last().?);
         try self.say(.note, "Interrupted. What should it do instead?", .{});
         try self.returnQueued();
     }
