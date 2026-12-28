@@ -1,3 +1,6 @@
+# AGENT_TUI_REMOTE, for dev-remote
+set dotenv-load
+
 default:
     @just --list
 
@@ -5,6 +8,12 @@ default:
 [positional-arguments]
 dev *args:
     zig build run -- "$@"
+
+# Start the TUI with the Ollama of another machine: just dev-remote mac-mini.local
+[positional-arguments]
+[no-cd]
+dev-remote *args: release
+    "{{justfile_directory()}}/scripts/remote.sh" "$@"
 
 # Run the test suite
 test:

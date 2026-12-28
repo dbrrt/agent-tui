@@ -45,15 +45,27 @@ It works on the directory you start it in, and is tested on Linux. It also build
 ```shell
 agent-tui                           # The first model that Ollama lists
 agent-tui --model qwen3             # Or $AGENT_TUI_MODEL
-agent-tui --host 192.168.1.10       # Or $OLLAMA_HOST
+agent-tui --host 127.0.0.1:11434    # Or $OLLAMA_HOST
 agent-tui --context 65536           # 32768 tokens by default
 ```
 
-Ollama has no password. To use one on another machine, a tunnel is safer than opening its port:
+### With the model on another machine
 
 ```shell
-ssh -N -L 11434:127.0.0.1:11434 my-server
+scripts/remote.sh mac-mini.local                 # Any host that ssh knows
+scripts/remote.sh me@192.168.1.10 --model qwen3  # The rest goes to agent-tui
 ```
+
+It opens an SSH tunnel to Ollama on that machine, starts the TUI in the current directory, and closes the tunnel at the end. Nothing has to be opened to the network, which matters because Ollama has no password.
+
+With `$AGENT_TUI_REMOTE` set to the host, `scripts/remote.sh` is enough. In this repository, `just dev-remote` builds first and also reads it from a `.env` file:
+
+```shell
+echo 'AGENT_TUI_REMOTE=mac-mini.local' > .env
+just dev-remote
+```
+
+### Keys
 
 | Key | Action |
 | --- | --- |
