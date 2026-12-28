@@ -36,7 +36,9 @@ zig build -Doptimize=ReleaseSafe
 ./zig-out/bin/agent-tui
 ```
 
-It works on the directory you start it in, and is tested on Linux.
+Zig 0.17 cannot build it yet. With [proto](https://moonrepo.dev/proto), `proto install` in the repository gets the right version.
+
+It works on the directory you start it in, and is tested on Linux. It also builds for macOS.
 
 ## Usage
 
