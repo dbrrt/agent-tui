@@ -6,12 +6,12 @@
 
 A coding agent in your terminal, in the spirit of Claude Code. The model runs on your own machine with [Ollama](https://ollama.com), or at Anthropic, OpenAI, Google and 21 other providers with an API key. Written in Zig with [zigtui](https://github.com/dbrrt/zigtui).
 
-**[Documentation](https://dbrrt.github.io/agent-tui/)** · [Quickstart](https://dbrrt.github.io/agent-tui/quickstart) · [Keys and commands](https://dbrrt.github.io/agent-tui/keys) · [Limits](https://dbrrt.github.io/agent-tui/limits)
+**[Documentation](https://dbrrt.github.io/agent-tui/)** · [Quickstart](https://dbrrt.github.io/agent-tui/quickstart) · [Keys and commands](https://dbrrt.github.io/agent-tui/keys) · [Limits](https://dbrrt.github.io/agent-tui/limits) · [Roadmap](ROADMAP.md)
 
 <img src="assets/edit.png" alt="A diff, and the question whether to make this change"/>
 
 - **You decide.** It shows the diff before it changes a file, and asks before it runs a command, until you turn that off with `shift-tab`. [Permissions](https://dbrrt.github.io/agent-tui/permissions)
-- **Any of 25 providers.** Ollama, Anthropic, OpenAI, Google, xAI, Mistral, DeepSeek, OpenRouter, Groq and more, chosen in `/settings`. [Providers](https://dbrrt.github.io/agent-tui/providers)
+- **Any of 25 providers.** Ollama, Anthropic, OpenAI, Google, xAI, Mistral, DeepSeek, OpenRouter, Groq and more, chosen in `/settings`. `/model` changes the model, even while it works. [Providers](https://dbrrt.github.io/agent-tui/providers)
 - **Thoughts on show.** `ctrl-o` shows what a thinking model thinks, as it comes in.
 - **Conversations are kept.** Go on with an earlier one at any time. [Conversations](https://dbrrt.github.io/agent-tui/conversations)
 - **More tools.** Add MCP servers that run as a program. [MCP servers](https://dbrrt.github.io/agent-tui/mcp)
@@ -27,6 +27,18 @@ Bonsai 2 27B, running on a Mac mini, works out a fix:
 The answer, after running the tests:
 
 <img src="assets/answer.png" alt="The tests pass, and the model explains the three problems it fixed"/>
+
+Another model can take over in the middle of the work:
+
+<img src="assets/models.png" alt="The list of models, open while the model works on failing tests"/>
+
+`/settings` chooses the provider:
+
+<img src="assets/settings.png" alt="The list of providers, with Ollama in use and the others in need of an API key"/>
+
+Everything else is behind a slash:
+
+<img src="assets/commands.png" alt="The commands that show after typing a slash"/>
 
 </details>
 

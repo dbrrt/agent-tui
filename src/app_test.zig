@@ -61,7 +61,17 @@ const Setup = struct {
     fn settle(self: *Setup) !void {
         for (0..2000) |_| {
             _ = self.h.tick();
-            if (self.app.lookup == null and (self.app.phase == .idle or self.app.phase == .approving)) return;
+            if (!self.app.isLooking() and (self.app.phase == .idle or self.app.phase == .approving)) return;
+            try testing.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return error.TestTimedOut;
+    }
+
+    /// Waits until it is known what a model can do, also during the work.
+    fn waitLookup(self: *Setup) !void {
+        for (0..1000) |_| {
+            _ = self.h.tick();
+            if (!self.app.isLooking()) return;
             try testing.io.sleep(.fromMilliseconds(5), .awake);
         }
         return error.TestTimedOut;
@@ -299,6 +309,30 @@ test "a queued message is sent after the answer" {
     try s.h.expectVisible("● Second.");
 }
 
+test "the model can be changed during the work" {
+    var s: Setup = undefined;
+    const wait = calls("bash", "{\"command\":\"until [ -e go ]; do sleep 0.01; done\"}");
+    try s.init(&.{ tags, show, wait, tags, show, tags, show, answer("Done.") });
+    defer s.deinit();
+    try s.say("go");
+    try s.h.send("1");
+    try testing.expect(s.app.phase == .running);
+    try s.h.send("/model\r");
+    try s.waitLookup();
+    try s.h.expectVisible("❯ tiny ✓");
+    _ = s.h.press(.down);
+    try s.h.send("\r");
+    try s.waitLookup();
+    try testing.expectEqualStrings("big", s.app.config.model);
+    try testing.expect(s.app.phase == .running);
+    // The work goes on with the new one.
+    try s.tmp.dir.writeFile(testing.io, .{ .sub_path = "go", .data = "" });
+    try s.settle();
+    try s.h.expectVisible("● Done.");
+    try expectContains(s.lastRequest(), "\"model\":\"big\"");
+    try expectContains(s.lastRequest(), "\"tool_name\":\"bash\"");
+}
+
 test "a full context is summarized, and the work goes on" {
     var s: Setup = undefined;
     const full: FakeServer.Reply = .{ .body = "{\"message\":{\"content\":\"Long.\"},\"done\":true,\"prompt_eval_count\":30000,\"eval_count\":10}\n" };
@@ -311,6 +345,69 @@ test "a full context is summarized, and the work goes on" {
     try s.h.expectVisible("● Short.");
     try expectContains(s.lastRequest(), "THE SUMMARY");
     try testing.expect(std.mem.indexOf(u8, s.lastRequest(), "Long.") == null);
+}
+
+test "each model can have a context of its own" {
+    var s: Setup = undefined;
+    try s.initWith(&.{ tags, show, answer("One."), tags, show, tags, show, answer("Two."), tags, show, answer("Three.") }, .{ .base = "", .root = "", .settings_file = "settings.json" });
+    defer s.deinit();
+    try s.say("/context");
+    try s.h.expectVisible("The context of tiny is 32768 tokens by default.");
+    for ([_][]const u8{ "/context 5", "/context k", "/context -8k", "/context 99999999999999999999m", "/context much" }) |wrong| {
+        try s.say("/clear");
+        try s.say(wrong);
+        try s.h.expectVisible("The context needs a number from 4096");
+    }
+    try s.say("/context 8k");
+    try s.h.expectVisible("The context of tiny is now 8000 tokens.");
+    try s.say("one");
+    try expectContains(s.lastRequest(), "\"num_ctx\":8000");
+    try expectContains(try s.file("settings.json"), "\"tiny\": 8000");
+
+    // The other model keeps the default.
+    try s.say("/model");
+    try s.h.expectVisible("❯ tiny ✓  context 8000");
+    _ = s.h.press(.down);
+    try s.h.send("\r");
+    try s.settle();
+    try s.say("two");
+    try expectContains(s.lastRequest(), "\"model\":\"big\"");
+    try expectContains(s.lastRequest(), "\"num_ctx\":32768");
+
+    // The next start finds it in the file.
+    const settings = @import("settings.zig");
+    s.app.config.settings = try settings.load(s.arena.allocator(), testing.io, s.app.config.settings_file);
+    s.app.config.model = "tiny";
+    try s.restart(false);
+    try s.say("three");
+    try expectContains(s.lastRequest(), "\"num_ctx\":8000");
+    try s.say("/context default");
+    try s.h.expectVisible("The context of tiny is now 32768 tokens, the default.");
+    try testing.expect(std.mem.indexOf(u8, try s.file("settings.json"), "tiny") == null);
+}
+
+test "a hosted model takes no more context than it can" {
+    var s: Setup = undefined;
+    const models: FakeServer.Reply = .{ .body =
+        \\{"models":[{"name":"models/gemini-3-pro","inputTokenLimit":1000000,"supportedGenerationMethods":["generateContent"]}]}
+    };
+    try s.initWith(&.{models}, using(.google, "gemini-3-pro"));
+    defer s.deinit();
+    try s.say("/context");
+    try s.h.expectVisible("is 200000 tokens by default");
+    try s.say("/context 500k");
+    try s.h.expectVisible("is now 500000 tokens.");
+    try s.h.expectVisible("It is forgotten when you quit");
+    try s.say("/context 2M");
+    try s.h.expectVisible("is now 1000000 tokens, the most it takes.");
+}
+
+test "a context that is only guessed can be made larger" {
+    var s: Setup = undefined;
+    try s.initWith(&.{.{ .body = "{\"data\":[{\"id\":\"gpt-5\",\"created\":1}]}" }}, using(.openai, "gpt-5"));
+    defer s.deinit();
+    try s.say("/context 400k");
+    try s.h.expectVisible("The context of gpt-5 is now 400000 tokens.");
 }
 
 test "commands" {
@@ -351,6 +448,12 @@ test "writing a message" {
     _ = s.h.press(.up);
     try testing.expectEqualStrings("one\ntwo\nthree", s.app.input.text());
     _ = s.h.press(.down);
+    try testing.expectEqualStrings("", s.app.input.text());
+    // What is marked is copied once, and then the input is cleared.
+    try s.h.send("ab\x1b[1;2D\x03");
+    try testing.expectEqualStrings("b", s.h.copied.items);
+    try testing.expectEqualStrings("ab", s.app.input.text());
+    try s.h.send("\x03");
     try testing.expectEqualStrings("", s.app.input.text());
     // Twice to quit, and a key in between starts over.
     try s.h.send("\x03x\x03\x03");
@@ -895,6 +998,111 @@ test "an API key is checked, saved and used" {
     try testing.expect(std.mem.indexOf(u8, try s.file("settings.json"), "sk-secret") == null);
     _ = s.h.press(.escape);
     try s.h.expectVisible("tiny at http://127.0.0.1");
+}
+
+test "Claude models are listed by family" {
+    const family = @import("anthropic.zig").family;
+    try testing.expectEqualStrings("sonnet", family("claude-sonnet-4-5-20250929"));
+    try testing.expectEqualStrings("sonnet", family("claude-3-5-sonnet-latest"));
+    for ([_][]const u8{ "claude-2.1", "claude-", "gpt-5", "" }) |other| try testing.expectEqualStrings("", family(other));
+
+    var s: Setup = undefined;
+    const models: FakeServer.Reply = .{ .body =
+        \\{"data":[{"id":"claude-opus-4-5"},{"id":"claude-sonnet-4-5"},{"id":"claude-haiku-4-5"},{"id":"claude-opus-4-1"},{"id":"claude-3-7-sonnet"},{"id":"claude-2.1"}]}
+    };
+    try s.initWith(&.{ models, models, models }, using(.anthropic, "claude-3-7-sonnet"));
+    defer s.deinit();
+    try s.h.send("/model\r");
+    try s.settle();
+    try s.h.expectVisible("  Claude Opus  2 models");
+    try s.h.expectVisible("❯ Claude Sonnet  2 models ✓");
+    // There is nothing to choose in a family of one.
+    try s.h.expectVisible("  claude-haiku-4-5");
+    try s.h.expectVisible("  claude-2.1");
+    try s.h.expectNotVisible("claude-sonnet-4-5");
+
+    try s.h.send("\r");
+    try s.h.expectVisible(" Claude Sonnet ");
+    try s.h.expectVisible("❯ claude-3-7-sonnet ✓");
+    try s.h.expectVisible("  claude-sonnet-4-5");
+    try s.h.expectNotVisible("opus");
+    _ = s.h.press(.escape);
+    try s.h.expectVisible("❯ Claude Sonnet");
+
+    click(&s, 5, try rowOf(&s, "Claude Opus"));
+    click(&s, 5, try rowOf(&s, "claude-opus-4-1"));
+    try s.settle();
+    try testing.expect(s.app.picker == null);
+    try testing.expectEqualStrings("claude-opus-4-1", s.app.config.model);
+}
+
+test "Gemini models are listed by family" {
+    const family = @import("google.zig").family;
+    try testing.expectEqualStrings("pro", family("gemini-3-pro-preview"));
+    try testing.expectEqualStrings("flash", family("gemini-flash-latest"));
+    try testing.expectEqualStrings("flash-lite", family("gemini-2.5-flash-lite"));
+    try testing.expectEqualStrings("flash-lite", family("gemini-2.5-flash-lite-preview-06-17"));
+    for ([_][]const u8{ "gemini-3", "gemini-", "claude-opus-4-1", "" }) |other| try testing.expectEqualStrings("", family(other));
+
+    var s: Setup = undefined;
+    const models: FakeServer.Reply = .{ .body =
+        \\{"models":[{"name":"models/gemini-3-pro","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-2.5-pro","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-3-flash","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-2.5-flash-lite","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-2.0-flash-lite","supportedGenerationMethods":["generateContent"]}]}
+    };
+    try s.initWith(&.{ models, models, models }, using(.google, "gemini-2.5-pro"));
+    defer s.deinit();
+    try s.h.send("/model\r");
+    try s.settle();
+    try s.h.expectVisible("❯ Gemini Pro  2 models ✓");
+    try s.h.expectVisible("  Gemini Flash  2 models");
+    try s.h.expectVisible("  Gemini Flash-Lite  2 models");
+
+    click(&s, 5, try rowOf(&s, "Gemini Flash-Lite"));
+    try s.h.expectVisible(" Gemini Flash-Lite ");
+    try s.h.expectVisible("gemini-2.5-flash-lite");
+    try s.h.expectNotVisible("gemini-3-flash");
+    click(&s, 5, try rowOf(&s, "gemini-2.0-flash-lite"));
+    try s.settle();
+    try testing.expectEqualStrings("gemini-2.0-flash-lite", s.app.config.model);
+}
+
+test "the models of all providers with a key are listed" {
+    var s: Setup = undefined;
+    // The order of the requests is not known, so this answers both.
+    const both: FakeServer.Reply = .{ .body =
+        \\{"data":[{"id":"claude-opus-4-5"},{"id":"claude-opus-4-1"}],"models":[{"name":"models/gemini-3-pro","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]}]}
+    };
+    const refused: FakeServer.Reply = .{ .status = "401 Unauthorized", .body = "{\"error\":{\"message\":\"bad key\"}}" };
+    var config = using(.anthropic, "claude-opus-4-1");
+    config.settings.accounts.set(.google, .{ .key = "g-secret" });
+    config.settings_file = "settings.json";
+    try s.initWith(&.{ both, both, both, both, refused, refused }, config);
+    defer s.deinit();
+    try s.h.send("/model\r");
+    try s.settle();
+    try s.h.expectVisible("❯ Claude Opus  2 models ✓");
+    try s.h.expectVisible("  gemini-3-pro");
+    try s.h.expectVisible("Google");
+    // One without a key is not asked.
+    try testing.expectEqual(3, s.server.requests.items.len);
+    for (s.server.requests.items) |request| {
+        const google = std.mem.indexOf(u8, request, "/v1beta/") != null;
+        try testing.expectEqual(google, std.mem.indexOf(u8, request, "g-secret") != null);
+        try testing.expectEqual(!google, std.mem.indexOf(u8, request, "sk-secret") != null);
+    }
+
+    // The provider changes with the model.
+    _ = s.h.press(.down);
+    try s.h.send("\r");
+    try s.settle();
+    try testing.expectEqual(.google, s.app.provider);
+    try s.h.expectVisible("gemini-3-pro at Google");
+    try expectContains(try s.file("settings.json"), "\"provider\": \"google\"");
+
+    // One that does not work says so, and what was known stays.
+    try s.h.send("/model\r");
+    try s.settle();
+    try s.h.expectVisible("Anthropic: bad key");
+    try s.h.expectVisible("❯ gemini-3-pro ✓");
 }
 
 test "leaving the settings stops the check" {

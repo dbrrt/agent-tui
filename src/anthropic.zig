@@ -191,6 +191,16 @@ fn finish(turn: *client.Turn, scratch: Allocator) !void {
     if (complete) turn.raw = out.written();
 }
 
+/// The word that says which kind of Claude a model is, such as "sonnet". It
+/// comes before the version, or after it in older names. Empty if there is none.
+pub fn family(model: []const u8) []const u8 {
+    const prefix = "claude-";
+    if (!std.mem.startsWith(u8, model, prefix)) return "";
+    var parts = std.mem.splitScalar(u8, model[prefix.len..], '-');
+    while (parts.next()) |part| if (part.len > 0 and std.ascii.isAlphabetic(part[0])) return part;
+    return "";
+}
+
 pub fn find(lookup: *client.Lookup) !void {
     const arena = lookup.arena.allocator();
     const Supported = struct { supported: bool = false };

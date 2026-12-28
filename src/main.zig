@@ -26,7 +26,8 @@ const usage =
     \\                        at $OLLAMA_HOST or 127.0.0.1:11434
     \\  --context <tokens>    Size of the context. By default 32768 for Ollama,
     \\                        where more needs more memory, and at most 200000
-    \\                        for the others
+    \\                        for the others. A size that you set for a model
+    \\                        with /context comes first
     \\
 ;
 
@@ -80,7 +81,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (is(arg, "--context")) {
             const tokens = std.fmt.parseInt(usize, args[i], 10) catch 0;
             context = tokens;
-            if (tokens < 4096 or tokens > 16 * 1024 * 1024) fail("--context needs a number of at least 4096", .{});
+            if (tokens < settings_mod.Context.min or tokens > settings_mod.Context.max) fail("--context needs a number of at least 4096", .{});
         } else model = args[i];
     }
     if (host.len == 0) host = "127.0.0.1";

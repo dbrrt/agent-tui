@@ -375,12 +375,13 @@ pub fn find(lookup: *client.Lookup) !void {
     }
     lookup.models = names;
     if (!lookup.choose("This API key has no models that can be used here.")) return;
-    lookup.traits = .{ .has_tools = true, .thinks_by_itself = true, .context = usual_context };
+    lookup.traits = .{ .has_tools = true, .thinks_by_itself = true, .context = usual_context, .context_guessed = true };
     // Some take names that are not in the list, such as one's own models.
     for (models.items) |model| if (std.mem.eql(u8, idOf(model), lookup.model)) {
         lookup.traits.has_tools = hasTools(model) orelse true;
         const context = contextOf(model) orelse break;
         lookup.traits.context = context;
+        lookup.traits.context_guessed = false;
         if (outputOf(model)) |most| lookup.traits.max_output = @min(most, max_output, context / 4);
         break;
     };

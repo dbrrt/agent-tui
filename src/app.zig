@@ -3,9 +3,11 @@
 
 const std = @import("std");
 const zui = @import("zui");
+const anthropic = @import("anthropic.zig");
 const chat_mod = @import("chat.zig");
 const clean = @import("clean.zig");
 const Clipboard = @import("clipboard.zig").Clipboard;
+const google = @import("google.zig");
 const keys_mod = @import("keys.zig");
 const mcp = @import("mcp.zig");
 const client = @import("client.zig");
@@ -34,7 +36,7 @@ pub const Config = struct {
     /// Empty for the first model that the server lists.
     model: []const u8 = "",
     /// The size of Ollama's context. For the others it is a limit, if the
-    /// user asked for it.
+    /// user asked for it. A model with a size of its own does not use it.
     context: usize = 32 * 1024,
     context_given: bool = false,
     /// The real path of the working directory.
@@ -68,6 +70,9 @@ const Slot = struct {
 
 /// A list that takes the place of the input.
 const Picker = enum { model, conversation, server, provider };
+
+/// A model in the list, and who runs it.
+const Model = struct { kind: provider.Kind, name: []const u8 };
 
 /// What the mouse marked in the transcript.
 const Selection = struct {
@@ -162,6 +167,7 @@ const slash_commands = [_]SlashCommand{
     .{ .name = "/compact", .about = "Replace the conversation with a summary to free context" },
     .{ .name = "/resume", .about = "Go on with an earlier conversation" },
     .{ .name = "/model", .about = "Choose the model" },
+    .{ .name = "/context", .about = "Set the size of the context for this model, such as 64k" },
     .{ .name = "/settings", .about = "Choose the provider and set API keys" },
     .{ .name = "/think", .about = "Turn thinking on or off" },
     .{ .name = "/mcp", .about = "Start and stop MCP servers" },
@@ -188,9 +194,16 @@ pub const App = struct {
 
     provider: provider.Kind = .ollama,
     accounts: std.EnumArray(provider.Kind, settings_mod.Account) = .initFill(.{}),
+    /// The models whose context has a size of its own.
+    contexts: std.ArrayList(settings_mod.Context) = .empty,
     lookup: ?*client.Lookup = null,
     looking_for: LookingFor = .traits,
-    models: []const []const u8 = &.{},
+    /// Asks the providers that are not in use for their models.
+    others: std.EnumArray(provider.Kind, ?*client.Lookup) = .initFill(null),
+    /// Those of a provider are together, in the order of the providers.
+    models: []const Model = &.{},
+    /// A model of the family that is in the list, or null for all families.
+    family: ?Model = null,
     traits: client.Traits = .{},
     think: bool = true,
     /// The provider whose API key is being entered, in place of the list.
@@ -280,6 +293,7 @@ pub const App = struct {
         self.input.placeholder_style = Style.default.withDim();
         const arena = self.arena.allocator();
         self.help_lines = try helpLines(arena, &config.keys);
+        try self.contexts.appendSlice(arena, config.settings.contexts);
         if (config.state.len > 0) self.folder = try store.folder(arena, config.state, config.root);
         if (config.continues) {
             try self.listConversations();
@@ -304,6 +318,7 @@ pub const App = struct {
         for (self.slots) |slot| if (slot.server) |server| server.hangUp();
         for (self.slots) |slot| if (slot.server) |server| server.destroy();
         if (self.lookup) |lookup| lookup.destroy();
+        self.stopOthers();
         self.allowed.deinit(self.gpa);
         self.queued.deinit(self.gpa);
         self.sent.deinit(self.gpa);
@@ -684,7 +699,11 @@ pub const App = struct {
     }
 
     fn interruptOrQuit(self: *App) !Cmd {
-        if (try self.copyMarked()) |cmd| return cmd;
+        if (try self.copyMarked()) |cmd| {
+            // Otherwise the next press would only copy it again.
+            self.input.anchor = null;
+            return cmd;
+        }
         const time = self.now();
         if (self.quit_armed_ms) |armed| if (time - armed < 2000) return .quit;
         if (self.isBusy()) {
@@ -827,7 +846,7 @@ pub const App = struct {
         }.is;
 
         if (is(name, "/exit")) return .quit;
-        const changes_chat = is(name, "/clear") or is(name, "/compact") or is(name, "/init") or is(name, "/model") or is(name, "/settings") or is(name, "/resume") or is(name, "/mcp");
+        const changes_chat = is(name, "/clear") or is(name, "/compact") or is(name, "/init") or is(name, "/settings") or is(name, "/resume") or is(name, "/mcp");
         if (changes_chat and self.isBusy()) {
             try self.say(.note, "Press esc to stop the model first.", .{});
             return .none;
@@ -856,8 +875,10 @@ pub const App = struct {
             } else {
                 // The server may have new ones, or was not there before.
                 try self.look(self.config.model, .traits);
-                self.pickModel();
+                try self.pickModel();
             }
+        } else if (is(command, "/context")) {
+            try self.changeContext(argument);
         } else if (is(command, "/settings")) {
             self.picker = .provider;
             self.picked = @intFromEnum(self.provider);
@@ -880,6 +901,47 @@ pub const App = struct {
             try self.say(.note, "There is no answer to copy yet.", .{});
         }
         return .none;
+    }
+
+    /// Sets the size of the context for the model in use, or says what it is.
+    fn changeContext(self: *App, wanted: []const u8) !void {
+        const model = self.current();
+        if (model.name.len == 0) return self.say(.note, "There is no model yet.", .{});
+        if (wanted.len == 0) return self.say(.note, "The context of {s} is {d} tokens{s}. /context 64k sets it for this model, and /context default takes that back.", .{
+            model.name,
+            self.contextLimit(),
+            if (self.ownContext(model) == null) " by default" else "",
+        });
+        const Context = settings_mod.Context;
+        const tokens: ?usize = if (std.mem.eql(u8, wanted, "default")) null else parseTokens(wanted) orelse
+            return self.say(.failure, "The context needs a number from {d} to {d}, such as 64000 or 64k, or the word default.", .{ Context.min, Context.max });
+
+        const arena = self.arena.allocator();
+        for (self.contexts.items, 0..) |context, i| if (sameModel(model, .{ .kind = context.kind, .name = context.model })) {
+            _ = self.contexts.orderedRemove(i);
+            break;
+        };
+        if (tokens) |n| try self.contexts.append(arena, .{ .kind = model.kind, .model = try arena.dupe(u8, model.name), .tokens = n });
+        const limit = self.contextLimit();
+        const less = if (tokens) |n| limit < n else false;
+        try self.say(.note, "The context of {s} is now {d} tokens{s}.", .{ model.name, limit, if (less) ", the most it takes" else if (tokens == null) ", the default" else "" });
+
+        if (self.config.settings_file.len == 0) return self.say(.note, "It is forgotten when you quit, since the settings cannot be saved.", .{});
+        settings_mod.saveContext(self.gpa, self.io, self.config.settings_file, model.kind, model.name, tokens) catch |err|
+            try self.say(.failure, "Cannot save {s} ({t}).", .{ self.config.settings_file, err });
+    }
+
+    /// A number such as 64000, 64k or 1m, or null if it is not a possible size.
+    fn parseTokens(text: []const u8) ?usize {
+        const unit: usize = switch (std.ascii.toLower(text[text.len - 1])) {
+            'k' => 1000,
+            'm' => 1_000_000,
+            else => 1,
+        };
+        const digits = if (unit > 1) text[0 .. text.len - 1] else text;
+        const n = std.fmt.parseInt(usize, digits, 10) catch return null;
+        const tokens = std.math.mul(usize, n, unit) catch return null;
+        return if (tokens >= settings_mod.Context.min and tokens <= settings_mod.Context.max) tokens else null;
     }
 
     fn toggleThinking(self: *App) !void {
@@ -1062,14 +1124,9 @@ pub const App = struct {
         const kind = lookup.server.kind;
         // Until it works, the one before stays in use.
         const connecting = self.looking_for == .provider;
-        if (lookup.models.len > 0 and !(connecting and lookup.failure != null)) {
-            const names = try arena.alloc([]const u8, lookup.models.len);
-            for (names, lookup.models) |*to, from| to.* = try arena.dupe(u8, from);
-            self.models = names;
-            if (self.picker == .model) self.picked = @min(self.picked, names.len - 1);
-        }
+        if (lookup.models.len > 0 and !(connecting and lookup.failure != null)) try self.setModels(kind, lookup.models);
         if (lookup.failure) |failure| {
-            if (self.models.len == 0 and self.picker == .model) self.picker = null;
+            self.closeEmptyList();
             // The model may be gone, but the key is good.
             if (connecting and lookup.models.len > 0 and self.accounts.get(kind).model.len > 0) {
                 self.accounts.getPtr(kind).model = "";
@@ -1087,24 +1144,162 @@ pub const App = struct {
         }
         if (connecting and self.picker == .provider) {
             self.stopEntering();
-            self.pickModel();
+            try self.pickModel();
         }
         if (!self.traits.has_tools) try self.say(.note, "{s} cannot call tools, so it can only talk.", .{self.config.model});
     }
 
-    fn pickModel(self: *App) void {
+    /// Whether an answer about models is still to come.
+    pub fn isLooking(self: *const App) bool {
+        if (self.lookup != null) return true;
+        for (self.others.values) |other| if (other != null) return true;
+        return false;
+    }
+
+    /// Shows the models of all providers that can be used.
+    fn pickModel(self: *App) !void {
+        self.stopOthers();
+        var usable: std.ArrayList(Model) = .empty;
+        for (self.models) |model| if (self.isUsable(model.kind)) try usable.append(self.arena.allocator(), model);
+        self.models = usable.items;
         self.picker = .model;
-        self.picked = 0;
-        for (self.models, 0..) |model, i| {
-            if (std.mem.eql(u8, model, self.config.model)) self.picked = i;
+        self.listFamily(null, self.current());
+        for (std.enums.values(provider.Kind)) |kind| {
+            if (kind == self.provider or !self.isUsable(kind)) continue;
+            // Only the list counts, so it does not matter which model it is about.
+            self.others.set(kind, try .start(self.gpa, self.io, self.serverOf(kind, self.accounts.get(kind).key), ""));
         }
+    }
+
+    fn isUsable(self: *const App, kind: provider.Kind) bool {
+        return kind == self.provider or self.accounts.get(kind).key.len > 0;
+    }
+
+    fn stopOthers(self: *App) void {
+        for (&self.others.values) |*other| if (other.*) |lookup| {
+            other.* = null;
+            lookup.destroy();
+        };
+    }
+
+    fn finishOthers(self: *App) !void {
+        for (&self.others.values) |*other| {
+            const lookup = other.* orelse continue;
+            if (!lookup.isDone()) continue;
+            other.* = null;
+            defer lookup.destroy();
+            // Its key may be gone by now.
+            if (!self.isUsable(lookup.server.kind)) continue;
+            if (lookup.models.len > 0) {
+                try self.setModels(lookup.server.kind, lookup.models);
+            } else if (lookup.failure) |failure| try self.say(.failure, "{s}", .{failure});
+            self.closeEmptyList();
+        }
+    }
+
+    fn closeEmptyList(self: *App) void {
+        if (self.models.len == 0 and self.picker == .model and !self.isLooking()) self.picker = null;
+    }
+
+    /// Replaces the models of a provider. What is picked stays picked.
+    fn setModels(self: *App, kind: provider.Kind, names: []const []const u8) !void {
+        const picked = self.modelAt(self.picked) orelse self.current();
+        const arena = self.arena.allocator();
+        var models: std.ArrayList(Model) = .empty;
+        for (self.models) |model| if (@intFromEnum(model.kind) < @intFromEnum(kind)) try models.append(arena, model);
+        for (names) |name| try models.append(arena, .{ .kind = kind, .name = try arena.dupe(u8, name) });
+        for (self.models) |model| if (@intFromEnum(model.kind) > @intFromEnum(kind)) try models.append(arena, model);
+        self.models = models.items;
+        if (self.picker != .model) return;
+        self.listFamily(self.family, picked);
+        // The open family may be gone.
+        if (self.pickerRows() == 0) self.listFamily(null, picked);
+    }
+
+    /// The model in use.
+    fn current(self: *const App) Model {
+        return .{ .kind = self.provider, .name = self.config.model };
+    }
+
+    /// Lists the models of a family, or all families, and goes to `model`.
+    fn listFamily(self: *App, family: ?Model, model: Model) void {
+        self.family = family;
+        self.picked = 0;
+        // A click before the next drawing was meant for the other list.
+        self.choices = .{};
+        var row: usize = 0;
+        while (self.modelAt(row)) |listed| : (row += 1) {
+            if (sameModel(listed, model) or (family == null and sameFamily(listed, model))) self.picked = row;
+        }
+    }
+
+    fn sameModel(a: Model, b: Model) bool {
+        return a.kind == b.kind and std.mem.eql(u8, a.name, b.name);
+    }
+
+    fn sameFamily(a: Model, b: Model) bool {
+        const family = familyOf(a.name);
+        return a.kind == b.kind and family.len > 0 and std.mem.eql(u8, family, familyOf(b.name)) and isGemini(a.name) == isGemini(b.name);
+    }
+
+    /// Empty for a model without a family, which is listed by itself.
+    fn familyOf(name: []const u8) []const u8 {
+        return if (isGemini(name)) google.family(name) else anthropic.family(name);
+    }
+
+    fn isGemini(name: []const u8) bool {
+        return std.mem.startsWith(u8, name, google.family_prefix);
+    }
+
+    /// The model in a row of the list. For a family it is the first one.
+    fn modelAt(self: *const App, row: usize) ?Model {
+        var left = row;
+        for (self.models, 0..) |model, i| {
+            if (!self.isListed(i)) continue;
+            if (left == 0) return model;
+            left -= 1;
+        }
+        return null;
+    }
+
+    fn isListed(self: *const App, i: usize) bool {
+        const model = self.models[i];
+        if (self.family) |family| return sameFamily(model, family);
+        for (self.models[0..i]) |earlier| if (sameFamily(earlier, model)) return false;
+        return true;
+    }
+
+    /// How many models a row stands for.
+    fn modelsBehind(self: *const App, model: Model) usize {
+        if (self.family != null) return 1;
+        var count: usize = 0;
+        for (self.models) |other| count += @intFromBool(sameFamily(other, model));
+        return @max(count, 1);
+    }
+
+    /// Such as "Claude Sonnet" or "Gemini Flash-Lite".
+    fn familyTitle(buffer: []u8, name: []const u8) []const u8 {
+        const title = std.fmt.bufPrint(buffer, "{s} {s}", .{ if (isGemini(name)) "gemini" else "claude", familyOf(name) }) catch return name;
+        for (title, 0..) |*char, i| {
+            if (i == 0 or title[i - 1] == ' ' or title[i - 1] == '-') char.* = std.ascii.toUpper(char.*);
+        }
+        return title;
     }
 
     /// Tokens that the conversation may take.
     fn contextLimit(self: *const App) usize {
-        if (self.provider == .ollama) return self.config.context;
-        const wanted = if (self.config.context_given) self.config.context else max_hosted_context;
+        const own = self.ownContext(self.current());
+        if (self.provider == .ollama) return own orelse self.config.context;
+        // The user may know better than a guess.
+        if (own) |tokens| if (self.traits.context_guessed) return tokens;
+        const wanted = own orelse if (self.config.context_given) self.config.context else max_hosted_context;
         return if (self.traits.context > 0) @min(wanted, self.traits.context) else wanted;
+    }
+
+    /// The size that the user set for a model, or null.
+    fn ownContext(self: *const App, model: Model) ?usize {
+        for (self.contexts.items) |context| if (sameModel(model, .{ .kind = context.kind, .name = context.model })) return context.tokens;
+        return null;
     }
 
     // --- Settings ---
@@ -1200,7 +1395,11 @@ pub const App = struct {
 
     fn pickerRows(self: *const App) usize {
         return switch (self.picker orelse return 0) {
-            .model => self.models.len,
+            .model => count: {
+                var count: usize = 0;
+                for (0..self.models.len) |i| count += @intFromBool(self.isListed(i));
+                break :count count;
+            },
             .conversation => self.conversations.len,
             .server => self.slots.len,
             .provider => std.enums.values(provider.Kind).len,
@@ -1210,7 +1409,9 @@ pub const App = struct {
     fn handlePickerKey(self: *App, picker: Picker, key: Key) !void {
         if (self.entering) |kind| return self.handleEnteringKey(kind, key);
         const n = self.pickerRows();
-        if (key.is(.escape) or n == 0) {
+        if (key.is(.escape) and picker == .model and self.family != null) {
+            self.listFamily(null, self.modelAt(self.picked) orelse self.current());
+        } else if (key.is(.escape) or n == 0) {
             if (picker == .provider) self.stopConnecting();
             self.forgetting = null;
             self.picker = null;
@@ -1227,9 +1428,12 @@ pub const App = struct {
             const picked = self.picked;
             // There may be more than one server to start.
             if (picker == .server) return self.toggleServer(&self.slots[picked]);
+            const model = if (picker == .model) self.modelAt(picked).? else self.current();
+            if (picker == .model and self.modelsBehind(model) > 1) return self.listFamily(model, self.current());
             self.picker = null;
             self.picked = 0;
-            if (picker == .model) try self.look(self.models[picked], .model) else try self.open(self.conversations[picked].id);
+            if (picker == .conversation) return self.open(self.conversations[picked].id);
+            try self.lookAt(self.serverOf(model.kind, self.accounts.get(model.kind).key), model.name, .model);
         }
     }
 
@@ -1281,7 +1485,7 @@ pub const App = struct {
         const request: chat_mod.Request = .{
             .model = self.config.model,
             .system = try self.systemPrompt(arena),
-            .context = self.config.context,
+            .context = self.contextLimit(),
             .think = if (self.traits.thinks) self.think or self.traits.always_thinks else null,
             .max_output = self.traits.max_output,
             .tools = if (self.traits.has_tools) try self.toolSchemas(arena) else null,
@@ -1316,13 +1520,14 @@ pub const App = struct {
             \\
         );
         if (self.config.instructions.len > 0)
-            try out.print(arena, "\nInstructions from the project, in {s}:\n\n{s}\n", .{ self.config.instructions_file, self.config.instructions });
+            try out.print(arena, "\nInstructions from the project, in {s}:\n\n{s}\n", .{ self.config.instructions_file, try clean.clipped(arena, self.config.instructions, self.contextLimit()) });
         return out.items;
     }
 
     /// Goes on with whatever has finished in the background.
     fn poll(self: *App) !void {
         try self.finishLookup();
+        try self.finishOthers();
         try self.checkServers();
         switch (self.phase) {
             .idle, .approving => {},
@@ -1809,8 +2014,10 @@ pub const App = struct {
     }
 
     fn drawPicker(self: *App, picker: Picker, area: Rect, buf: *zui.Buffer) void {
+        var title: [64]u8 = undefined;
+        var name: [64]u8 = undefined;
         const block: zui.Block = .{ .borders = .rounded, .style = self.theme.accent, .title = switch (picker) {
-            .model => " Model ",
+            .model => if (self.family) |family| std.fmt.bufPrint(&title, " {s} ", .{familyTitle(&name, family.name)}) catch " Model " else " Model ",
             .conversation => " Conversations ",
             .server => " MCP servers, enter to start or stop ",
             .provider => " Providers ",
@@ -1833,9 +2040,20 @@ pub const App = struct {
             var scratch: [256]u8 = undefined;
             switch (picker) {
                 .model => {
-                    const model = self.models[i];
-                    const end = buf.setString(x, y, model, inner.right() -| x, style);
-                    if (std.mem.eql(u8, model, self.config.model)) _ = buf.setString(end, y, " ✓", inner.right() -| end, self.theme.success);
+                    const model = self.modelAt(i).?;
+                    const behind = self.modelsBehind(model);
+                    var end = buf.setString(x, y, if (behind > 1) familyTitle(&scratch, model.name) else model.name, inner.right() -| x, style);
+                    if (behind > 1) end = buf.setString(end, y, std.fmt.bufPrint(&scratch, "  {d} models", .{behind}) catch unreachable, inner.right() -| end, self.theme.muted);
+                    if (sameModel(model, self.current()) or (behind > 1 and sameFamily(model, self.current())))
+                        end = buf.setString(end, y, " ✓", inner.right() -| end, self.theme.success);
+                    if (behind == 1) if (self.ownContext(model)) |tokens| {
+                        end = buf.setString(end, y, std.fmt.bufPrint(&scratch, "  context {d}", .{tokens}) catch unreachable, inner.right() -| end, self.theme.muted);
+                    };
+                    // Whose it is, if they are not all from the same.
+                    const whose = model.kind.name();
+                    const at = inner.right() -| (zui.text.width(whose) + 1);
+                    if (self.models[0].kind != self.models[self.models.len - 1].kind and at > end + 1)
+                        _ = buf.setString(at, y, whose, inner.right() -| at, self.theme.muted);
                 },
                 .conversation => {
                     const item = self.conversations[i];
@@ -1908,6 +2126,8 @@ pub const App = struct {
                 "enter check and save · esc back"
             else if (self.picker == .provider)
                 "↑↓ choose · enter use · e enter API key · d remove it · esc close"
+            else if (self.picker == .model and self.family != null)
+                "↑↓ choose · enter confirm · esc back"
             else
                 "↑↓ choose · enter confirm · esc cancel";
             _ = buf.setString(line.x, line.y, hint, line.width, muted);

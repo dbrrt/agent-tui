@@ -193,6 +193,24 @@ fn finish(turn: *client.Turn, scratch: Allocator) !void {
     if (complete) turn.raw = out.written();
 }
 
+pub const family_prefix = "gemini-";
+
+/// The word that says which kind of Gemini a model is, such as "pro". The
+/// small ones are a family of their own, "flash-lite". Empty if there is none.
+pub fn family(model: []const u8) []const u8 {
+    if (!std.mem.startsWith(u8, model, family_prefix)) return "";
+    const lite = "-lite";
+    var parts = std.mem.splitScalar(u8, model[family_prefix.len..], '-');
+    while (true) {
+        const rest = parts.rest();
+        const part = parts.next() orelse return "";
+        if (part.len == 0 or !std.ascii.isAlphabetic(part[0])) continue;
+        const after = rest[part.len..];
+        const is_lite = std.mem.startsWith(u8, after, lite) and (after.len == lite.len or after[lite.len] == '-');
+        return if (is_lite) rest[0 .. part.len + lite.len] else part;
+    }
+}
+
 pub fn find(lookup: *client.Lookup) !void {
     const arena = lookup.arena.allocator();
     const Model = struct {
@@ -230,5 +248,5 @@ fn canTalk(name: []const u8) bool {
     for ([_][]const u8{ "image", "banana", "tts", "live", "audio", "transcribe", "embedding", "robotics", "computer-use" }) |other| {
         if (std.mem.indexOf(u8, name, other) != null) return false;
     }
-    return std.mem.startsWith(u8, name, "gemini-");
+    return std.mem.startsWith(u8, name, family_prefix);
 }

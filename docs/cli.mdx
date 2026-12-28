@@ -13,7 +13,7 @@ agent-tui [--continue] [--model <name>] [--host <address>] [--context <tokens>]
 | `-c`, `--continue` | Go on with the last conversation in this directory |
 | `-m`, `--model <name>` | The model. Otherwise the one you chose last, or for Ollama the first in its list |
 | `--host <address>` | Use Ollama at this address, whatever `/settings` says. Without it, Ollama is at `127.0.0.1:11434` |
-| `--context <tokens>` | Size of the context, at least 4096. For Ollama 32768 by default, and more needs more memory. For the [others](/providers) what the model takes, but at most 200000 by default |
+| `--context <tokens>` | Size of the context, at least 4096. For Ollama 32768 by default, and more needs more memory. For the [others](/providers) what the model takes, but at most 200000 by default. A size set with [`/context`](/providers#context) comes first |
 | `-h`, `--help` | Show the help |
 | `--version` | Show the version |
 

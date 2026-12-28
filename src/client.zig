@@ -340,6 +340,8 @@ pub const Traits = struct {
     has_tools: bool = false,
     /// The most tokens it takes, or 0 if that is not known.
     context: usize = 0,
+    /// The provider does not say, so `context` is only what is usual.
+    context_guessed: bool = false,
     /// The most tokens in a reply, or 0 if that is not known.
     max_output: usize = 0,
 };

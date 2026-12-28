@@ -34,7 +34,7 @@ Type `/settings` to choose who runs the model:
 | Novita AI | Open models | [novita.ai](https://novita.ai/settings/key-management) |
 | Baseten | Open models | [app.baseten.co](https://app.baseten.co/settings/api_keys) |
 
-`enter` uses a provider, and asks for an API key if it has none. The key is checked, and then you choose a model. If it does not work, the provider you had stays in use. Hugging Face, NVIDIA, SambaNova and Novita AI list their models for any key, so there a wrong one only shows with your first message. `/model` changes the model later, and `/model <name>` takes one without the list, which is long at some of them.
+`enter` uses a provider, and asks for an API key if it has none. The key is checked, and then you choose a model. If it does not work, the provider you had stays in use. Hugging Face, NVIDIA, SambaNova and Novita AI list their models for any key, so there a wrong one only shows with your first message. `/model` changes the model later. It lists those of every provider that has an API key, and choosing one also changes the provider. Ollama's are only listed while Ollama is in use. `/model <name>` takes a model of the provider in use without the list, which is long at some of them. Both also work while the model is busy: the reply that is being written is finished by the old model, and the new one goes on from there. Claude and Gemini models are listed by family, such as Sonnet or Flash: `enter` shows the models of one, and `esc` goes back.
 
 `e` enters another key. `d`, pressed twice, removes it.
 
@@ -71,4 +71,8 @@ With the providers below Google in the table, the model decides whether it think
 
 ## Context
 
-The conversation may take what the model allows, but at most 200000 tokens, since every request sends all of it. `--context` sets another limit. Where a provider does not say what a model allows, it is taken to be 128000.
+The conversation may take what the model allows, but at most 200000 tokens, since every request sends all of it. `--context` sets another limit. Where a provider does not say what a model allows, it is taken to be 128000, and for OpenAI 200000, or 128000 for older models.
+
+Each model can have a size of its own. `/context 64k` sets it for the model in use, from 4096 tokens up, and `k` stands for 1000. It is kept in `settings.json`, comes before `--context`, and `/model` shows it in the list. `/context` says what the size is, and `/context default` goes back to the usual one. It can go above 200000, but not above what the provider says the model allows. Where the provider does not say, your number is taken as it is, so one that is too large fails at the provider.
+
+For Ollama this is the size it loads the model with, so a larger one needs more memory.

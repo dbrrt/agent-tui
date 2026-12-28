@@ -153,7 +153,7 @@ pub fn find(lookup: *client.Lookup) !void {
     } else _ = try lookup.ask(Model, try client.modelPath(arena, "/v1/models/", lookup.model), null) orelse return;
     // The list says nothing about what they can do.
     const old = isOld(lookup.model);
-    lookup.traits = .{ .has_tools = true, .thinks = !old, .always_thinks = !old, .context = if (old) 128_000 else 200_000 };
+    lookup.traits = .{ .has_tools = true, .thinks = !old, .always_thinks = !old, .context = if (old) 128_000 else 200_000, .context_guessed = true };
 }
 
 /// Those that came before all of them did reason.
