@@ -11,9 +11,9 @@ agent-tui [--continue] [--model <name>] [--host <address>] [--context <tokens>]
 | Option | What it does |
 | --- | --- |
 | `-c`, `--continue` | Go on with the last conversation in this directory |
-| `-m`, `--model <name>` | The model. Otherwise the first one that Ollama lists |
-| `--host <address>` | Where Ollama is, `127.0.0.1:11434` by default |
-| `--context <tokens>` | Size of the context, 32768 by default and at least 4096. More needs more memory |
+| `-m`, `--model <name>` | The model. Otherwise the one you chose last, or for Ollama the first in its list |
+| `--host <address>` | Use Ollama at this address, whatever `/settings` says. Without it, Ollama is at `127.0.0.1:11434` |
+| `--context <tokens>` | Size of the context, at least 4096. For Ollama 32768 by default, and more needs more memory. For the [others](/providers) what the model takes, but at most 200000 by default |
 | `-h`, `--help` | Show the help |
 | `--version` | Show the version |
 
@@ -23,8 +23,8 @@ An option wins over its variable.
 
 | Variable | What it does |
 | --- | --- |
-| `AGENT_TUI_MODEL` | The model, like `--model` |
-| `OLLAMA_HOST` | Where Ollama is, like `--host` |
+| `AGENT_TUI_MODEL` | The model for Ollama, like `--model` |
+| `OLLAMA_HOST` | Where Ollama is. Unlike `--host`, it does not choose Ollama |
 | `XDG_CONFIG_HOME` | Where the configuration is, `~/.config` by default |
 | `XDG_STATE_HOME` | Where conversations and logs are, `~/.local/state` by default |
 

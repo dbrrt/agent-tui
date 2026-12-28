@@ -36,6 +36,9 @@ const Saved = struct {
     thinking_ms: i64 = 0,
     name: []const u8 = "",
     args: []const u8 = "",
+    id: []const u8 = "",
+    raw: []const u8 = "",
+    origin: []const u8 = "",
     diff: []const u8 = "",
     state: Entry.State = .ok,
 };
@@ -87,6 +90,9 @@ pub fn save(gpa: Allocator, io: Io, dir: []const u8, id: []const u8, root: []con
         .thinking_ms = from.thinking_ms,
         .name = from.call.name,
         .args = from.call.args,
+        .id = from.call.id,
+        .raw = from.raw,
+        .origin = from.origin,
         .diff = from.diff,
         .state = from.state,
     };
@@ -166,7 +172,7 @@ pub fn load(gpa: Allocator, io: Io, dir: []const u8, id: []const u8) !Loaded {
         if (saved.kind == .tool) {
             // They go into a request as they are.
             const value = std.json.parseFromSliceLeaky(std.json.Value, arena, saved.args, .{}) catch .null;
-            try chat.addCall(.{ .name = saved.name, .args = if (value == .object) saved.args else "{}" });
+            try chat.addCall(.{ .name = saved.name, .args = if (value == .object) saved.args else "{}", .id = saved.id });
             const entry = chat.last().?;
             entry.diff = try own.dupe(u8, saved.diff);
             entry.state = saved.state;
@@ -177,6 +183,11 @@ pub fn load(gpa: Allocator, io: Io, dir: []const u8, id: []const u8) !Loaded {
             const entry = try chat.add(saved.kind, saved.text);
             try entry.thinking.appendSlice(own, saved.thinking);
             entry.thinking_ms = saved.thinking_ms;
+            const raw = if (saved.raw.len > 0) std.json.parseFromSliceLeaky(std.json.Value, arena, saved.raw, .{}) catch .null else .null;
+            if (raw == .array) {
+                entry.raw = try own.dupe(u8, saved.raw);
+                entry.origin = try own.dupe(u8, saved.origin);
+            }
         }
     }
     chat.summary = try chat.arena.allocator().dupe(u8, body.summary);
@@ -204,7 +215,9 @@ test "a conversation comes back as it was" {
     const said = try chat.add(.assistant, "Sure.");
     try said.thinking.appendSlice(chat.arena.allocator(), "hm");
     said.thinking_ms = 1500;
-    try chat.addCall(.{ .name = "edit_file", .args = "{\"path\":\"a\"}" });
+    said.raw = "[{\"type\":\"text\"}]";
+    said.origin = "someone";
+    try chat.addCall(.{ .name = "edit_file", .args = "{\"path\":\"a\"}", .id = "call-1" });
     chat.last().?.diff = "@@ -1 +1 @@\n-a\n+b\n";
     try chat.finishCall(chat.last().?, .ok, "The file was changed.");
     try chat.addCall(.{ .name = "bash", .args = "{\"command\":\"ls\"}" });
@@ -227,6 +240,9 @@ test "a conversation comes back as it was" {
     try testing.expectEqualStrings(try chat.write(a, request), try loaded.chat.write(a, request));
     const edit = loaded.chat.entries.items[3];
     try testing.expectEqualStrings("a", edit.subject);
+    try testing.expectEqualStrings("call-1", edit.call.id);
+    try testing.expectEqualStrings("[{\"type\":\"text\"}]", loaded.chat.entries.items[2].raw);
+    try testing.expectEqualStrings("someone", loaded.chat.entries.items[2].origin);
     try testing.expectEqualStrings("@@ -1 +1 @@\n-a\n+b\n", edit.diff);
     try testing.expectEqual(.rejected, loaded.chat.last().?.state);
     try testing.expectEqual(1500, loaded.chat.entries.items[2].thinking_ms);

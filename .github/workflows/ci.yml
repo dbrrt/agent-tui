@@ -36,3 +36,5 @@ jobs:
       - run: zig build test --summary all
       - run: zig build -Doptimize=ReleaseSafe
       - run: ./zig-out/bin/agent-tui --help
+      - name: Build for macOS
+        run: zig build -Dtarget=aarch64-macos --prefix "${RUNNER_TEMP}/macos"
