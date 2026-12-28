@@ -158,6 +158,7 @@ test {
     _ = clean;
     _ = clipboard;
     _ = keys_mod;
+    _ = @import("image.zig");
     _ = ollama;
     _ = app_mod;
     _ = mcp;

@@ -8,6 +8,7 @@ const chat_mod = @import("chat.zig");
 const clean = @import("clean.zig");
 const Clipboard = @import("clipboard.zig").Clipboard;
 const google = @import("google.zig");
+const image_mod = @import("image.zig");
 const keys_mod = @import("keys.zig");
 const mcp = @import("mcp.zig");
 const client = @import("client.zig");
@@ -228,6 +229,8 @@ pub const App = struct {
     /// Written while the model was busy.
     queued: std.ArrayList(u8) = .empty,
     sent: std.ArrayList([]const u8) = .empty,
+    /// Every image so far. One goes out with each message that has its marker.
+    images: std.ArrayList(image_mod.Image) = .empty,
     /// Which of `sent` is in the input, while looking through them.
     recalled: ?usize = null,
 
@@ -322,6 +325,7 @@ pub const App = struct {
         self.allowed.deinit(self.gpa);
         self.queued.deinit(self.gpa);
         self.sent.deinit(self.gpa);
+        self.images.deinit(self.gpa);
         self.copied.deinit(self.gpa);
         self.input.deinit();
         self.key_input.deinit();
@@ -769,8 +773,49 @@ pub const App = struct {
     fn insertPasted(self: *App, text: []const u8) !void {
         var scratch: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch.deinit();
-        try self.input.paste(try clean.plain(scratch.allocator(), text));
+        const arena = scratch.allocator();
+        const plain = try clean.plain(arena, text);
+        try self.input.paste(try self.attach(arena, plain) orelse plain);
         self.inputChanged();
+    }
+
+    /// Reads the images whose paths were pasted, which is what a terminal does
+    /// with files that are dropped. Returns the markers to insert for them, or
+    /// null if the text stays as it is.
+    fn attach(self: *App, scratch: Allocator, text: []const u8) !?[]const u8 {
+        const paths = try image_mod.paths(scratch, text);
+        if (paths.len == 0) return null;
+        const found = try scratch.alloc(image_mod.Image, paths.len);
+        for (found, paths) |*image, path| image.* = image_mod.read(scratch, self.io, path) catch |err| {
+            self.inform(switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ImageTooLarge => "Images can have at most 3.75 MB, so this is only the path",
+                error.NotAnImage => "This is no PNG, JPEG, GIF or WebP, so this is only the path",
+                else => "The image cannot be read, so this is only the path",
+            });
+            return null;
+        };
+        var out: std.ArrayList(u8) = .empty;
+        for (found, paths) |*image, path| {
+            const name = try scratch.dupe(u8, std.fs.path.basename(path));
+            for (name) |*byte| if (std.ascii.isControl(byte.*)) {
+                byte.* = ' ';
+            };
+            image.marker = try std.fmt.allocPrint(scratch, "[{s}]", .{name});
+            var n: usize = 2;
+            const known = while (self.imageOf(image.marker)) |other| : (n += 1) {
+                if (std.mem.eql(u8, other.data, image.data)) break true;
+                image.marker = try std.fmt.allocPrint(scratch, "[{s} {d}]", .{ name, n });
+            } else false;
+            if (!known) try self.images.append(self.gpa, try image.dupe(self.arena.allocator()));
+            try out.print(scratch, "{s} ", .{image.marker});
+        }
+        return out.items;
+    }
+
+    fn imageOf(self: *const App, marker: []const u8) ?image_mod.Image {
+        for (self.images.items) |image| if (std.mem.eql(u8, image.marker, marker)) return image;
+        return null;
     }
 
     fn inform(self: *App, notice: []const u8) void {
@@ -989,8 +1034,10 @@ pub const App = struct {
         self.selection = null;
         const arena = self.arena.allocator();
         self.conversation = try arena.dupe(u8, id);
-        for (self.chat.entries.items) |entry| if (entry.kind == .user)
+        for (self.chat.entries.items) |entry| if (entry.kind == .user) {
             try self.sent.append(self.gpa, try arena.dupe(u8, entry.text.items));
+            for (entry.images) |image| if (self.imageOf(image.marker) == null) try self.images.append(self.gpa, try image.dupe(arena));
+        };
     }
 
     /// Writes the conversation down if something happened in it.
@@ -1444,9 +1491,16 @@ pub const App = struct {
             if (self.queued.items.len > 0) try self.queued.append(self.gpa, '\n');
             return self.queued.appendSlice(self.gpa, text);
         }
-        _ = try self.chat.add(.user, text);
+        var images: std.ArrayList(image_mod.Image) = .empty;
+        // They live as long as the app, and so longer than the conversation.
+        for (self.images.items) |image| if (std.mem.indexOf(u8, text, image.marker) != null) try images.append(self.arena.allocator(), image);
+        if (images.items.len > 0 and self.traits.blind) {
+            if (self.input.text().len == 0) try self.input.setText(text);
+            return self.say(.failure, "{s} cannot see images. Choose another model with /model, or take the image out of the message.", .{self.config.model});
+        }
+        (try self.chat.add(.user, text)).images = images.items;
         self.unsaved = true;
-        self.bytes_since += text.len;
+        self.bytes_since += text.len + images.items.len * image_mod.context_bytes;
         self.scroll = null;
         if (self.config.model.len == 0) {
             // The server may be there by now.
@@ -1566,6 +1620,7 @@ pub const App = struct {
         defer turn.destroy();
         if (turn.failure) |failure| {
             try self.say(.failure, "{s}", .{failure});
+            if (turn.refused and self.chat.hasImages()) try self.say(.note, "This may be because of an image in the conversation. Choose a model that can see images with /model, or start again with /clear.", .{});
             return self.finish();
         }
         self.context_used = turn.prompt_tokens + turn.reply_tokens;

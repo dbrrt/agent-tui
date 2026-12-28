@@ -37,7 +37,17 @@ pub fn write(arena: Allocator, chat: *const chat_mod.Chat, request: chat_mod.Req
         .calls_in_words = true,
         .summarize = request.summarize,
     })) |step| switch (step) {
-        .user => |text| try writeText(&js, "user_input", text),
+        .user => |user| if (user.images.len == 0) try writeText(&js, "user_input", user.text) else {
+            try js.beginObject();
+            try js.objectField("type");
+            try js.write("user_input");
+            try js.objectField("content");
+            try js.beginArray();
+            for (user.images) |image| try js.write(.{ .type = "image", .mime_type = image.mime, .data = image.data });
+            try js.write(Text{ .text = user.text });
+            try js.endArray();
+            try js.endObject();
+        },
         .reply => |reply| {
             if (reply.raw.len == 0) {
                 try writeText(&js, "model_output", reply.text);
