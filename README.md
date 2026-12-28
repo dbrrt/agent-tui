@@ -39,6 +39,7 @@ It works on the directory you start it in, and is tested on Linux. It also build
 
 ```shell
 agent-tui                           # The first model that Ollama lists
+agent-tui --continue                # Go on with the last conversation here
 agent-tui --model qwen3             # Or $AGENT_TUI_MODEL
 agent-tui --host 127.0.0.1:11434    # Or $OLLAMA_HOST
 agent-tui --context 65536           # 32768 tokens by default
@@ -73,11 +74,37 @@ just dev-remote
 | `up`, `down` | Earlier messages |
 | `ctrl-c` twice | Quit |
 
-Type `/` for the commands: `/model`, `/think`, `/compact`, `/clear`, `/init`, `/copy`, `/help` and `/exit`.
+Type `/` for the commands: `/resume`, `/model`, `/think`, `/mcp`, `/compact`, `/clear`, `/init`, `/copy`, `/help` and `/exit`.
 
 Instructions for the model go in an `AGENTS.md` in the project. Without one, `CLAUDE.md` is read.
 
 When the context is four fifths full, the conversation is replaced with a summary and the work goes on.
+
+### Conversations
+
+They are saved as they go. `agent-tui --continue` opens the last one of the directory, and `/resume` lists all of them. `/clear` starts a new one and keeps the old.
+
+They are in `~/.local/state/agent-tui/conversations`, or below `$XDG_STATE_HOME`, readable only by you. They hold everything the model saw, including the contents of files, and stay until you delete them. If two terminals continue the same conversation, the last one to write wins.
+
+### MCP servers
+
+Servers that run as a program can add tools. They go in `.mcp.json` in the project, or in `~/.config/agent-tui/mcp.json` for all projects:
+
+```json
+{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "some-mcp-server"],
+      "env": { "TOKEN": "${GITHUB_TOKEN}" }
+    }
+  }
+}
+```
+
+`${NAME}` and `${NAME:-default}` are filled in from the environment. `/mcp` shows the servers, and starts and stops them. What they write to their error output is in `~/.local/state/agent-tui/logs`.
+
+A server from `.mcp.json` does not start until you allow it in `/mcp`, and again whenever its entry changes. The definitions of the tools take up context, so a small model does better with few of them.
 
 ## What it may do
 
@@ -87,14 +114,15 @@ When the context is four fifths full, the conversation is replaced with a summar
 | Change files in the project | Asks and shows the diff, unless you accept edits |
 | Anything outside of the project, or in `.git` | Asks |
 | Shell commands | Asks every time, unless you allowed exactly the same one before |
+| Tools of MCP servers | Asks, unless you allowed that tool before. Not in plan mode |
 
-Links that lead out of the project count as outside. There is no sandbox: a command you approve can do whatever you can.
+Links that lead out of the project count as outside. There is no sandbox: a command you approve can do whatever you can, and so can an MCP server. What you allowed is forgotten when you quit, except which servers may start.
 
 ## Not there yet
 
-- Conversations are not saved.
 - Only Ollama's own API is supported.
-- No MCP, no subagents, and one call at a time.
+- MCP servers behind a URL, and anything of MCP other than tools.
+- No subagents, and one call at a time.
 
 ## Development
 

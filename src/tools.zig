@@ -3,6 +3,7 @@
 const std = @import("std");
 const zui = @import("zui");
 const clean = @import("clean.zig");
+const mcp = @import("mcp.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -422,20 +423,23 @@ pub const Job = struct {
     arena: std.heap.ArenaAllocator,
     root: []const u8,
     call: Call,
+    /// Where the tool is, if it is not one of those here.
+    remote: ?mcp.Remote,
     result: Result = .{ .text = "" },
     done: std.atomic.Value(bool) = .init(false),
     future: Io.Future(void) = undefined,
 
-    pub fn start(gpa: Allocator, io: Io, root: []const u8, call: Call) !*Job {
+    pub fn start(gpa: Allocator, io: Io, root: []const u8, call: Call, remote: ?mcp.Remote) !*Job {
         const job = try gpa.create(Job);
         errdefer gpa.destroy(job);
-        job.* = .{ .gpa = gpa, .io = io, .arena = .init(gpa), .root = root, .call = call };
+        job.* = .{ .gpa = gpa, .io = io, .arena = .init(gpa), .root = root, .call = call, .remote = remote };
         job.future = try io.concurrent(work, .{job});
         return job;
     }
 
     fn work(job: *Job) void {
-        job.result = run(job.arena.allocator(), job.io, job.root, job.call);
+        const arena = job.arena.allocator();
+        job.result = if (job.remote) |remote| remote.server.call(arena, remote.own_name, job.call.args) else run(arena, job.io, job.root, job.call);
         job.done.store(true, .release);
     }
 
@@ -590,7 +594,7 @@ test "a job can be stopped" {
     var f: Fixture = try .init();
     defer f.deinit();
     const started = Io.Clock.awake.now(testing.io).toMilliseconds();
-    const job: *Job = try .start(testing.allocator, testing.io, f.root, .{ .name = "bash", .args = "{\"command\":\"sleep 30\"}" });
+    const job: *Job = try .start(testing.allocator, testing.io, f.root, .{ .name = "bash", .args = "{\"command\":\"sleep 30\"}" }, null);
     try testing.io.sleep(.fromMilliseconds(100), .awake);
     try testing.expect(!job.isDone());
     job.destroy();

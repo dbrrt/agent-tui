@@ -5,7 +5,9 @@ const std = @import("std");
 const zui = @import("zui");
 const chat_mod = @import("chat.zig");
 const clean = @import("clean.zig");
+const mcp = @import("mcp.zig");
 const ollama = @import("ollama.zig");
+const store = @import("store.zig");
 const tools = @import("tools.zig");
 const transcript = @import("transcript.zig");
 const Io = std.Io;
@@ -29,7 +31,28 @@ pub const Config = struct {
     /// What the project says about itself, such as in AGENTS.md.
     instructions: []const u8 = "",
     instructions_file: []const u8 = "",
+    /// Where conversations and logs are kept. Empty to keep nothing.
+    state: []const u8 = "",
+    /// Go on with the last conversation.
+    continues: bool = false,
+    servers: []const mcp.Config = &.{},
+    /// What is wrong with the configuration of the servers.
+    problems: []const []const u8 = &.{},
+    environ: ?*const std.process.Environ.Map = null,
 };
+
+/// An MCP server, running or not.
+const Slot = struct {
+    config: mcp.Config,
+    log: []const u8,
+    trusted: bool,
+    server: ?*mcp.Server = null,
+    /// Why it does not run any more.
+    failure: []const u8 = "",
+};
+
+/// A list that takes the place of the input.
+const Picker = enum { model, conversation, server };
 
 pub const Mode = enum {
     ask,
@@ -64,8 +87,10 @@ const slash_commands = [_]SlashCommand{
     .{ .name = "/help", .about = "Show keys and commands" },
     .{ .name = "/clear", .about = "Start a new conversation" },
     .{ .name = "/compact", .about = "Replace the conversation with a summary to free context" },
+    .{ .name = "/resume", .about = "Go on with an earlier conversation" },
     .{ .name = "/model", .about = "Choose the model" },
     .{ .name = "/think", .about = "Turn thinking on or off" },
+    .{ .name = "/mcp", .about = "Start and stop MCP servers" },
     .{ .name = "/init", .about = "Write an AGENTS.md that describes this project" },
     .{ .name = "/copy", .about = "Copy the last answer" },
     .{ .name = "/exit", .about = "Quit" },
@@ -83,7 +108,7 @@ const help_text =
     \\ctrl+c twice        quit
     \\shift+drag          select text, in most terminals
     \\
-    \\/clear  /compact  /model  /think  /init  /copy  /exit
+    \\/clear  /compact  /resume  /model  /think  /mcp  /init  /copy  /exit
 ;
 
 const init_prompt =
@@ -108,7 +133,18 @@ pub const App = struct {
     has_tools: bool = false,
     think: bool = true,
 
-    /// Calls that need no more asking, as name and arguments.
+    slots: []Slot = &.{},
+    /// Where the conversations about this project are, or empty.
+    folder: []const u8 = "",
+    /// The file of this conversation, once it has one.
+    conversation: ?[]const u8 = null,
+    /// Holds `conversations`.
+    list_arena: std.heap.ArenaAllocator,
+    conversations: []const store.Item = &.{},
+    unsaved: bool = false,
+    save_failed: bool = false,
+
+    /// Calls that need no more asking, as `callKey` has them.
     allowed: std.StringHashMapUnmanaged(void) = .empty,
     /// Written while the model was busy.
     queued: std.ArrayList(u8) = .empty,
@@ -118,9 +154,9 @@ pub const App = struct {
 
     expanded: bool = false,
     help: bool = false,
-    /// Picked row of the command list or the model list.
+    /// Picked row of the command list or the picker.
     picked: usize = 0,
-    picking_model: bool = false,
+    picker: ?Picker = null,
     /// First visible row, or null to follow the end.
     scroll: ?usize = null,
     transcript_area: Rect = .{},
@@ -146,25 +182,44 @@ pub const App = struct {
             .io = io,
             .config = config,
             .arena = .init(gpa),
+            .list_arena = .init(gpa),
             .chat = .init(gpa),
             .input = .init(gpa),
         };
+        errdefer self.deinit();
         self.input.wrap = true;
         self.input.accepts_newlines = false;
         self.input.placeholder = "Ask for a change, or type / for commands";
         self.input.placeholder_style = Style.default.withDim();
+        const arena = self.arena.allocator();
+        if (config.state.len > 0) self.folder = try store.folder(arena, config.state, config.root);
+        if (config.continues) {
+            try self.listConversations();
+            if (self.conversations.len > 0) try self.open(self.conversations[0].id) else try self.say(.note, "There is no earlier conversation in this directory.", .{});
+        }
+        for (config.problems) |problem| try self.say(.failure, "{s}", .{problem});
+        try self.initServers();
         try self.look(config.model);
         return self;
     }
 
     pub fn deinit(self: *App) void {
+        if (self.isBusy()) {
+            if (self.phase == .replying) self.receive(self.phase.replying) catch {};
+            self.closeCalls("Interrupted by the user. It may have been done in part.") catch {};
+            self.unsaved = true;
+        }
         self.stopWork();
+        self.save();
+        for (self.slots) |slot| if (slot.server) |server| server.hangUp();
+        for (self.slots) |slot| if (slot.server) |server| server.destroy();
         if (self.lookup) |lookup| lookup.destroy();
         self.allowed.deinit(self.gpa);
         self.queued.deinit(self.gpa);
         self.sent.deinit(self.gpa);
         self.input.deinit();
         self.chat.deinit();
+        self.list_arena.deinit();
         self.arena.deinit();
     }
 
@@ -179,7 +234,9 @@ pub const App = struct {
     // --- Events ---
 
     pub fn update(self: *App, event: zui.Event) Cmd {
+        defer self.save();
         return self.handle(event) catch |err| {
+            self.unsaved = true;
             self.stopWork();
             self.closeCalls("Interrupted.") catch {};
             _ = self.chat.add(.failure, @errorName(err)) catch {};
@@ -248,8 +305,8 @@ pub const App = struct {
             try self.handleApproval(key);
             return .none;
         }
-        if (self.picking_model) {
-            try self.handleModelKey(key);
+        if (self.picker) |picker| {
+            try self.handlePickerKey(picker, key);
             return .none;
         }
         if (key.is(.escape)) {
@@ -406,7 +463,7 @@ pub const App = struct {
         }.is;
 
         if (is(name, "/exit")) return .quit;
-        const changes_chat = is(name, "/clear") or is(name, "/compact") or is(name, "/init") or is(name, "/model");
+        const changes_chat = is(name, "/clear") or is(name, "/compact") or is(name, "/init") or is(name, "/model") or is(name, "/resume") or is(name, "/mcp");
         if (changes_chat and self.isBusy()) {
             try self.say(.note, "Press esc to stop the model first.", .{});
             return .none;
@@ -422,6 +479,7 @@ pub const App = struct {
             self.help = true;
         } else if (is(command, "/clear")) {
             self.chat.clear();
+            self.conversation = null;
             self.context_used = 0;
             self.bytes_since = 0;
             self.scroll = null;
@@ -433,12 +491,22 @@ pub const App = struct {
             } else {
                 // The server may have new ones, or was not there before.
                 try self.look(self.config.model);
-                self.picking_model = true;
+                self.picker = .model;
                 self.picked = 0;
                 for (self.models, 0..) |model, i| {
                     if (is(model, self.config.model)) self.picked = i;
                 }
             }
+        } else if (is(command, "/resume")) {
+            try self.listConversations();
+            if (self.conversations.len == 0) return self.sayNone("There are no earlier conversations in this directory.");
+            self.picker = .conversation;
+            self.picked = 0;
+        } else if (is(command, "/mcp")) {
+            if (self.slots.len == 0) return self.sayNone("There are no MCP servers. They go in .mcp.json in the project, or in ~/.config/agent-tui/mcp.json.");
+            try self.showUntrusted();
+            self.picker = .server;
+            self.picked = 0;
         } else if (is(command, "/think")) {
             try self.toggleThinking();
         } else if (is(command, "/init")) {
@@ -466,7 +534,145 @@ pub const App = struct {
         var scratch: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch.deinit();
         _ = try self.chat.add(kind, try std.fmt.allocPrint(scratch.allocator(), fmt, args));
+        // What is being written has to stay the last one.
+        const entries = self.chat.entries.items;
+        if (self.phase == .replying) std.mem.swap(Entry, &entries[entries.len - 1], &entries[entries.len - 2]);
         self.scroll = null;
+    }
+
+    fn sayNone(self: *App, comptime text: []const u8) !Cmd {
+        try self.say(.note, text, .{});
+        return .none;
+    }
+
+    // --- Saved conversations ---
+
+    fn listConversations(self: *App) !void {
+        self.conversations = &.{};
+        _ = self.list_arena.reset(.free_all);
+        if (self.folder.len == 0) return;
+        self.conversations = store.list(self.list_arena.allocator(), self.io, self.folder) catch |err|
+            return self.say(.failure, "Cannot list the conversations ({t}).", .{err});
+    }
+
+    /// Replaces the conversation with a saved one.
+    fn open(self: *App, id: []const u8) !void {
+        const loaded = store.load(self.gpa, self.io, self.folder, id) catch |err|
+            return self.say(.failure, "Cannot open this conversation ({t}).", .{err});
+        self.chat.deinit();
+        self.chat = loaded.chat;
+        self.context_used = loaded.context_used;
+        self.bytes_since = 0;
+        self.unsaved = false;
+        self.scroll = null;
+        const arena = self.arena.allocator();
+        self.conversation = try arena.dupe(u8, id);
+        for (self.chat.entries.items) |entry| if (entry.kind == .user)
+            try self.sent.append(self.gpa, try arena.dupe(u8, entry.text.items));
+    }
+
+    /// Writes the conversation down if something happened in it.
+    fn save(self: *App) void {
+        if (!self.unsaved or self.folder.len == 0) return;
+        self.unsaved = false;
+        self.trySave() catch |err| {
+            // Once is enough. It is tried again with the next change.
+            if (self.save_failed) return;
+            self.save_failed = true;
+            self.say(.failure, "Cannot save the conversation ({t}).", .{err}) catch {};
+        };
+    }
+
+    fn trySave(self: *App) !void {
+        if (self.conversation == null) self.conversation = try store.newId(self.arena.allocator(), self.io);
+        try store.save(self.gpa, self.io, self.folder, self.conversation.?, self.config.root, &self.chat, self.context_used + self.bytes_since / 4);
+        self.save_failed = false;
+    }
+
+    // --- MCP servers ---
+
+    fn initServers(self: *App) !void {
+        const arena = self.arena.allocator();
+        self.slots = try arena.alloc(Slot, self.config.servers.len);
+        for (self.slots, self.config.servers) |*slot, config| slot.* = .{
+            .config = config,
+            .log = if (self.config.state.len > 0) try std.fmt.allocPrint(arena, "{s}/logs/{s}.log", .{ self.config.state, config.name }) else "",
+            .trusted = mcp.isTrusted(arena, self.io, self.config.state, self.config.root, config),
+        };
+        for (self.slots) |*slot| if (slot.trusted) try self.startServer(slot);
+        try self.showUntrusted();
+    }
+
+    /// Says what the servers of the project would run.
+    fn showUntrusted(self: *App) !void {
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        var out: std.ArrayList(u8) = .empty;
+        for (self.slots) |slot| if (!slot.trusted) try out.print(arena, "\n{s}: {s}", .{ slot.config.name, try slot.config.commandLine(arena) });
+        if (out.items.len > 0) try self.say(.note, "The .mcp.json of this project has servers that you have not allowed yet. Start them in /mcp if you trust these commands:{s}", .{out.items});
+    }
+
+    fn startServer(self: *App, slot: *Slot) !void {
+        slot.failure = "";
+        slot.server = try .start(self.gpa, self.io, slot.config, .{ .root = self.config.root, .environ = self.config.environ, .log = slot.log });
+    }
+
+    fn toggleServer(self: *App, slot: *Slot) !void {
+        if (slot.server) |server| {
+            slot.server = null;
+            return server.destroy();
+        }
+        if (!slot.trusted) {
+            slot.trusted = true;
+            var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+            defer scratch.deinit();
+            mcp.trust(scratch.allocator(), self.io, self.config.state, self.config.root, slot.config) catch |err|
+                try self.say(.failure, "Cannot remember that {s} is allowed ({t}).", .{ slot.config.name, err });
+        }
+        try self.startServer(slot);
+    }
+
+    /// Clears away the servers that failed.
+    fn checkServers(self: *App) !void {
+        // A call may still be using one.
+        if (self.phase == .running) return;
+        for (self.slots) |*slot| {
+            const server = slot.server orelse continue;
+            slot.failure = switch (server.state.load(.acquire)) {
+                .starting => continue,
+                .failed => try self.arena.allocator().dupe(u8, server.failure),
+                .ready => if (server.isGone()) "It has stopped." else continue,
+            };
+            slot.server = null;
+            server.destroy();
+            try self.say(.failure, "The MCP server {s} does not work. {s}", .{ slot.config.name, slot.failure });
+        }
+    }
+
+    fn remoteTool(self: *const App, name: []const u8) ?mcp.Remote {
+        for (self.slots) |slot| {
+            const server = slot.server orelse continue;
+            if (server.state.load(.acquire) != .ready) continue;
+            for (server.tools) |tool| if (std.mem.eql(u8, tool.name, name)) return .{ .server = server, .own_name = tool.own_name };
+        }
+        return null;
+    }
+
+    /// Those that are built in, and those of the servers.
+    fn toolSchemas(self: *const App, arena: Allocator) ![]const u8 {
+        const own = tools.schemas(self.mode == .plan);
+        // Nobody knows which of the others change something.
+        if (self.mode == .plan) return own;
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(arena, own[0 .. own.len - 1]);
+        for (self.slots) |slot| {
+            const server = slot.server orelse continue;
+            if (server.state.load(.acquire) != .ready or server.tools.len == 0) continue;
+            try out.print(arena, ",{s}", .{server.schemas});
+        }
+        try out.append(arena, ']');
+        return out.items;
     }
 
     // --- Models ---
@@ -488,10 +694,10 @@ pub const App = struct {
             const names = try arena.alloc([]const u8, lookup.models.len);
             for (names, lookup.models) |*to, from| to.* = try arena.dupe(u8, from);
             self.models = names;
-            self.picked = @min(self.picked, names.len - 1);
+            if (self.picker == .model) self.picked = @min(self.picked, names.len - 1);
         }
         if (lookup.failure) |failure| {
-            if (self.models.len == 0) self.picking_model = false;
+            if (self.models.len == 0 and self.picker == .model) self.picker = null;
             return self.say(.failure, "{s}", .{failure});
         }
         self.config.model = try arena.dupe(u8, lookup.model);
@@ -500,17 +706,30 @@ pub const App = struct {
         if (!self.has_tools) try self.say(.note, "{s} cannot call tools, so it can only talk.", .{self.config.model});
     }
 
-    fn handleModelKey(self: *App, key: Key) !void {
-        const n = self.models.len;
+    fn pickerRows(self: *const App) usize {
+        return switch (self.picker orelse return 0) {
+            .model => self.models.len,
+            .conversation => self.conversations.len,
+            .server => self.slots.len,
+        };
+    }
+
+    fn handlePickerKey(self: *App, picker: Picker, key: Key) !void {
+        const n = self.pickerRows();
         if (key.is(.escape) or n == 0) {
-            self.picking_model = false;
+            self.picker = null;
+            self.picked = 0;
         } else if (key.is(.up)) {
             self.picked = (self.picked + n - 1) % n;
         } else if (key.is(.down)) {
             self.picked = (self.picked + 1) % n;
         } else if (key.is(.enter)) {
-            self.picking_model = false;
-            try self.look(self.models[self.picked]);
+            const picked = self.picked;
+            // There may be more than one server to start.
+            if (picker == .server) return self.toggleServer(&self.slots[picked]);
+            self.picker = null;
+            self.picked = 0;
+            if (picker == .model) try self.look(self.models[picked]) else try self.open(self.conversations[picked].id);
         }
     }
 
@@ -522,6 +741,7 @@ pub const App = struct {
             return self.queued.appendSlice(self.gpa, text);
         }
         _ = try self.chat.add(.user, text);
+        self.unsaved = true;
         self.bytes_since += text.len;
         self.scroll = null;
         if (self.config.model.len == 0) {
@@ -563,7 +783,7 @@ pub const App = struct {
             .system = try self.systemPrompt(arena),
             .context = self.config.context,
             .think = if (self.thinks) self.think else null,
-            .tools = if (self.has_tools) tools.schemas(self.mode == .plan) else null,
+            .tools = if (self.has_tools) try self.toolSchemas(arena) else null,
             .summarize = summarize,
         });
         self.thinking_since_ms = null;
@@ -601,6 +821,7 @@ pub const App = struct {
     /// Goes on with whatever has finished in the background.
     fn poll(self: *App) !void {
         try self.finishLookup();
+        try self.checkServers();
         switch (self.phase) {
             .idle, .approving => {},
             .replying => |turn| {
@@ -633,6 +854,7 @@ pub const App = struct {
     }
 
     fn finishReply(self: *App, turn: *ollama.Turn) !void {
+        self.unsaved = true;
         self.phase = .idle;
         defer turn.destroy();
         if (turn.failure) |failure| {
@@ -664,6 +886,7 @@ pub const App = struct {
             return self.finish();
         }
         try self.chat.compact(summary);
+        self.unsaved = true;
         self.context_used = 0;
         self.bytes_since = summary.len;
         try self.say(.note, "Replaced the conversation so far, {d} tokens, with a summary.", .{before});
@@ -679,11 +902,12 @@ pub const App = struct {
             defer scratch.deinit();
             const arena = scratch.allocator();
             const tool = entry.call.tool();
-            const access = tools.access(arena, self.io, self.config.root, entry.call);
+            const remote = self.remoteTool(entry.call.name) != null;
+            const access: tools.Access = if (remote) .outside else tools.access(arena, self.io, self.config.root, entry.call);
             const changes = tool == .write_file or tool == .edit_file;
 
             // It has no such tools then, but may try one from before.
-            if (self.mode == .plan and (changes or tool == .bash)) {
+            if (self.mode == .plan and (changes or tool == .bash or remote)) {
                 try self.finishCall(entry, .failed, "Not possible in plan mode. Present your plan instead.");
                 continue;
             }
@@ -707,19 +931,23 @@ pub const App = struct {
         try self.ask();
     }
 
+    /// What a yes for good is about: exactly this, or a tool of a server,
+    /// which rarely gets the same arguments twice.
     fn callKey(arena: Allocator, call: tools.Call) ![]const u8 {
+        if (call.tool() == null) return arena.dupe(u8, call.name);
         return std.fmt.allocPrint(arena, "{s} {s}", .{ call.name, call.args });
     }
 
     fn runCall(self: *App, i: usize) !void {
         const entry = &self.chat.entries.items[i];
-        const job: *tools.Job = try .start(self.gpa, self.io, self.config.root, entry.call);
+        const job: *tools.Job = try .start(self.gpa, self.io, self.config.root, entry.call, self.remoteTool(entry.call.name));
         entry.state = .running;
         self.phase = .{ .running = .{ .job = job, .entry = i } };
     }
 
     fn finishCall(self: *App, entry: *Entry, state: Entry.State, result: []const u8) !void {
         try self.chat.finishCall(entry, state, result);
+        self.unsaved = true;
         self.bytes_since += result.len;
     }
 
@@ -768,6 +996,7 @@ pub const App = struct {
     }
 
     fn interrupt(self: *App) !void {
+        self.unsaved = true;
         const was_reply = self.phase == .replying;
         if (was_reply) try self.receive(self.phase.replying);
         self.stopWork();
@@ -818,7 +1047,7 @@ pub const App = struct {
 
         const panel_rows: u16 = switch (self.phase) {
             .approving => 6,
-            else => if (self.picking_model) @intCast(@min(self.models.len, 10) + 3) else 0,
+            else => if (self.picker != null) @intCast(@min(self.pickerRows(), 10) + 3) else 0,
         };
         var input_view = self.input;
         const input_rows = inputRows(&input_view, area.width -| 6, @min(max_input_rows, area.height / 3));
@@ -837,8 +1066,8 @@ pub const App = struct {
         if (status_rows > 0) self.drawStatus(slots[2], buf);
         if (self.phase == .approving) {
             self.drawApproval(slots[3], buf);
-        } else if (self.picking_model) {
-            self.drawModels(slots[3], buf);
+        } else if (self.picker) |picker| {
+            self.drawPicker(picker, slots[3], buf);
         } else {
             const block: zui.Block = .{ .borders = .rounded, .style = switch (self.mode) {
                 .ask => self.theme.border,
@@ -970,13 +1199,15 @@ pub const App = struct {
             "Make this change?"
         else if (tool == .bash)
             "Run this command?"
+        else if (tool == null)
+            "Call this tool of an MCP server?"
         else
             "Look at this, outside of the project?", inner.width, Style.default.withBold());
         // It must not be possible to miss the start of a long command.
         if (transcript.measure(entry, self.transcript_area.width, .{ .expanded = self.expanded }) > self.transcript_area.height)
             _ = buf.setString(x + 1, inner.y, "↑ It is longer than the screen. Scroll up to see all of it.", inner.right() -| (x + 1), self.theme.warning);
 
-        const always = if (changes) "Yes, and accept all edits in this project (shift+tab)" else "Yes, and do not ask again for exactly this";
+        const always = if (changes) "Yes, and accept all edits in this project (shift+tab)" else if (tool == null) "Yes, and do not ask again for this tool" else "Yes, and do not ask again for exactly this";
         const options: []const []const u8 = if (approval.repeatable) &.{ "Yes", always, "No, and say what to do instead (esc)" } else &.{ "Yes", "No, and say what to do instead (esc)" };
         for (options, 0..) |option, i| {
             if (i + 1 >= inner.height) return;
@@ -989,28 +1220,66 @@ pub const App = struct {
         }
     }
 
-    fn drawModels(self: *App, area: Rect, buf: *zui.Buffer) void {
-        const block: zui.Block = .{ .borders = .rounded, .style = self.theme.accent, .title = " Model " };
+    fn drawPicker(self: *App, picker: Picker, area: Rect, buf: *zui.Buffer) void {
+        const block: zui.Block = .{ .borders = .rounded, .style = self.theme.accent, .title = switch (picker) {
+            .model => " Model ",
+            .conversation => " Conversations ",
+            .server => " MCP servers, enter to start or stop ",
+        } };
         block.render(area, buf);
         const inner = block.innerArea(area);
         if (inner.isEmpty()) return;
-        if (self.models.len == 0) {
+        const count = self.pickerRows();
+        if (count == 0) {
             _ = buf.setString(inner.x, inner.y, "Looking for models…", inner.width, self.theme.muted);
             return;
         }
         const rows = inner.height;
         const first = self.picked -| (rows - 1);
-        for (self.models[first..@min(self.models.len, first + rows)], first..) |model, i| {
+        for (first..@min(count, first + rows)) |i| {
             const y = inner.y + @as(u16, @intCast(i - first));
             const style = if (i == self.picked) self.theme.accent else Style.default;
             const x = buf.setString(inner.x, y, if (i == self.picked) "❯ " else "  ", inner.width, style);
-            const end = buf.setString(x, y, model, inner.right() -| x, style);
-            if (std.mem.eql(u8, model, self.config.model)) _ = buf.setString(end, y, " ✓", inner.right() -| end, self.theme.success);
+            var scratch: [256]u8 = undefined;
+            switch (picker) {
+                .model => {
+                    const model = self.models[i];
+                    const end = buf.setString(x, y, model, inner.right() -| x, style);
+                    if (std.mem.eql(u8, model, self.config.model)) _ = buf.setString(end, y, " ✓", inner.right() -| end, self.theme.success);
+                },
+                .conversation => {
+                    const item = self.conversations[i];
+                    const time = buf.setString(x, y, age(&scratch, Io.Clock.real.now(self.io).toMilliseconds() - item.time_ms), inner.right() -| x, self.theme.muted);
+                    const at = @max(time, x + 10);
+                    const end = buf.setString(at, y, item.title, inner.right() -| at, style);
+                    if (self.conversation) |id| if (std.mem.eql(u8, id, item.id)) {
+                        _ = buf.setString(end, y, " ✓", inner.right() -| end, self.theme.success);
+                    };
+                },
+                .server => {
+                    const slot = self.slots[i];
+                    const end = buf.setString(x, y, slot.config.name, inner.right() -| x, style) + 2;
+                    const state: []const u8, const color: Style = if (slot.server) |server| switch (server.state.load(.acquire)) {
+                        .starting => .{ "starting…", self.theme.muted },
+                        .ready => .{ std.fmt.bufPrint(&scratch, "✓ {d} {s}", .{ server.tools.len, if (server.tools.len == 1) "tool" else "tools" }) catch unreachable, self.theme.success },
+                        .failed => .{ "failed", self.theme.danger },
+                    } else if (!slot.trusted) .{ "not allowed yet, see above for what it runs", self.theme.warning } else if (slot.failure.len > 0) .{ slot.failure, self.theme.danger } else .{ "off", self.theme.muted };
+                    _ = buf.setString(end, y, state, inner.right() -| end, color);
+                },
+            }
         }
     }
 
+    fn age(buffer: []u8, ms: i64) []const u8 {
+        const minutes = @divTrunc(@max(ms, 0), std.time.ms_per_min);
+        if (minutes == 0) return "now";
+        if (minutes < 60) return std.fmt.bufPrint(buffer, "{d}m ago", .{minutes}) catch unreachable;
+        if (minutes < 24 * 60) return std.fmt.bufPrint(buffer, "{d}h ago", .{@divTrunc(minutes, 60)}) catch unreachable;
+        return std.fmt.bufPrint(buffer, "{d}d ago", .{@divTrunc(minutes, 24 * 60)}) catch unreachable;
+    }
+
     fn footerRows(self: *const App) u16 {
-        if (self.phase == .approving or self.picking_model) return 1;
+        if (self.phase == .approving or self.picker != null) return 1;
         var matching: [slash_commands.len]SlashCommand = undefined;
         const commands = self.matchingCommands(&matching);
         if (commands.len > 0) return @intCast(commands.len);
@@ -1027,7 +1296,7 @@ pub const App = struct {
         }.at;
         const line = row(area, 0).?;
         const muted = self.theme.muted;
-        if (self.phase == .approving or self.picking_model) {
+        if (self.phase == .approving or self.picker != null) {
             _ = buf.setString(line.x, line.y, "↑↓ choose · enter confirm · esc cancel", line.width, muted);
             return;
         }

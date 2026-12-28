@@ -2,17 +2,19 @@ const std = @import("std");
 const zui = @import("zui");
 const app_mod = @import("app.zig");
 const clean = @import("clean.zig");
+const mcp = @import("mcp.zig");
 const ollama = @import("ollama.zig");
 const App = app_mod.App;
 
 const usage =
-    \\Usage: agent-tui [--model <name>] [--host <address>] [--context <tokens>]
+    \\Usage: agent-tui [--continue] [--model <name>] [--host <address>] [--context <tokens>]
     \\
     \\A coding agent in your terminal, for models that run in Ollama. It works on
     \\the current directory.
     \\
     \\  -h, --help            Show this help
     \\  --version             Show the version
+    \\  -c, --continue        Go on with the last conversation in this directory
     \\  -m, --model <name>    The model, or $AGENT_TUI_MODEL. Otherwise the first
     \\                        one that Ollama lists
     \\  --host <address>      Where Ollama is, or $OLLAMA_HOST. Otherwise
@@ -29,6 +31,14 @@ fn fail(comptime fmt: []const u8, args: anytype) noreturn {
     std.process.exit(2);
 }
 
+/// A directory of ours in one of the user's, or null if there is no home.
+fn userDir(arena: std.mem.Allocator, env: *const std.process.Environ.Map, variable: []const u8, in_home: []const u8) !?[]const u8 {
+    if (env.get(variable)) |dir| if (std.fs.path.isAbsolute(dir)) return try std.fs.path.join(arena, &.{ dir, "agent-tui" });
+    const home = env.get("HOME") orelse return null;
+    if (!std.fs.path.isAbsolute(home)) return null;
+    return try std.fs.path.join(arena, &.{ home, in_home, "agent-tui" });
+}
+
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const io = init.io;
@@ -38,6 +48,7 @@ pub fn main(init: std.process.Init) !void {
     var host = env.get("OLLAMA_HOST") orelse "";
     var model = env.get("AGENT_TUI_MODEL") orelse "";
     var context: usize = 32 * 1024;
+    var continues = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -48,6 +59,10 @@ pub fn main(init: std.process.Init) !void {
         }.is;
         if (is(arg, "-h") or is(arg, "--help")) return std.Io.File.stdout().writeStreamingAll(io, usage);
         if (is(arg, "--version")) return std.Io.File.stdout().writeStreamingAll(io, version ++ "\n");
+        if (is(arg, "-c") or is(arg, "--continue")) {
+            continues = true;
+            continue;
+        }
         const known = is(arg, "-m") or is(arg, "--model") or is(arg, "--host") or is(arg, "--context");
         if (!known) fail("unknown argument {s}, see --help", .{arg});
         i += 1;
@@ -66,12 +81,24 @@ pub fn main(init: std.process.Init) !void {
     const root = try cwd.realPathFileAlloc(io, ".", arena);
     const home = env.get("HOME") orelse "";
     const in_home = home.len > 1 and std.mem.startsWith(u8, root, home) and (root.len == home.len or root[home.len] == '/');
+    const state = try userDir(arena, env, "XDG_STATE_HOME", ".local/state");
+    var servers: std.ArrayList(mcp.Config) = .empty;
+    var problems: std.ArrayList([]const u8) = .empty;
+    // The user's own come first, so that a project cannot replace them.
+    if (try userDir(arena, env, "XDG_CONFIG_HOME", ".config")) |dir|
+        try mcp.readConfig(arena, io, try std.fs.path.join(arena, &.{ dir, "mcp.json" }), false, &servers, &problems);
+    try mcp.readConfig(arena, io, ".mcp.json", true, &servers, &problems);
     var config: app_mod.Config = .{
         .base = base,
         .model = model,
         .context = context,
         .root = root,
         .folder = if (in_home) try std.fmt.allocPrint(arena, "~{s}", .{root[home.len..]}) else root,
+        .state = state orelse "",
+        .continues = continues,
+        .servers = servers.items,
+        .problems = problems.items,
+        .environ = env,
     };
     for ([_][]const u8{ "AGENTS.md", "CLAUDE.md" }) |name| {
         const text = cwd.readFileAlloc(io, name, arena, .limited(1024 * 1024)) catch continue;
@@ -104,7 +131,9 @@ test {
     _ = clean;
     _ = ollama;
     _ = app_mod;
+    _ = mcp;
     _ = @import("chat.zig");
+    _ = @import("store.zig");
     _ = @import("tools.zig");
     _ = @import("transcript.zig");
 }

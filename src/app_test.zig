@@ -1,6 +1,8 @@
 const std = @import("std");
 const zui = @import("zui");
-const App = @import("app.zig").App;
+const app_mod = @import("app.zig");
+const mcp = @import("mcp.zig");
+const App = app_mod.App;
 const FakeServer = @import("ollama.zig").FakeServer;
 const testing = std.testing;
 const Harness = zui.testing.Harness(App);
@@ -25,11 +27,21 @@ const Setup = struct {
     h: Harness,
 
     fn init(self: *Setup, replies: []const FakeServer.Reply) !void {
+        return self.initWith(replies, .{ .base = "", .root = "" });
+    }
+
+    /// With more of the configuration. State is kept in `state`, if it is set.
+    fn initWith(self: *Setup, replies: []const FakeServer.Reply, config: app_mod.Config) !void {
         try self.server.start(replies);
         self.tmp = testing.tmpDir(.{ .iterate = true });
         self.arena = .init(testing.allocator);
         const root = try self.tmp.dir.realPathFileAlloc(testing.io, ".", self.arena.allocator());
-        self.app = try .init(testing.allocator, testing.io, .{ .base = self.server.base, .root = root, .folder = "~/project" });
+        var full = config;
+        full.base = self.server.base;
+        full.root = root;
+        full.folder = "~/project";
+        if (config.state.len > 0) full.state = try std.fs.path.join(self.arena.allocator(), &.{ root, config.state });
+        self.app = try .init(testing.allocator, testing.io, full);
         self.app.guard_ms = 0;
         self.h = try .init(testing.allocator, &self.app, 80, 30);
         try self.settle();
@@ -51,6 +63,30 @@ const Setup = struct {
             try testing.io.sleep(.fromMilliseconds(5), .awake);
         }
         return error.TestTimedOut;
+    }
+
+    /// Ends the app and starts it again in the same place.
+    fn restart(self: *Setup, continues: bool) !void {
+        var config = self.app.config;
+        config.continues = continues;
+        self.h.deinit();
+        self.app.deinit();
+        self.app = try .init(testing.allocator, testing.io, config);
+        self.app.guard_ms = 0;
+        self.h = try .init(testing.allocator, &self.app, 80, 30);
+        try self.settle();
+    }
+
+    fn waitVisible(self: *Setup, text: []const u8) !void {
+        for (0..1000) |_| {
+            _ = self.h.tick();
+            // Unlike `expectVisible`, does not print the screen each time.
+            const screen = try self.h.snapshot();
+            defer testing.allocator.free(screen);
+            if (std.mem.indexOf(u8, screen, text) != null) return;
+            try testing.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return self.h.expectVisible(text);
     }
 
     fn say(self: *Setup, text: []const u8) !void {
@@ -316,4 +352,125 @@ test "a server that does not work" {
     try s.h.expectVisible("There is no model yet.");
     try s.say("hello");
     try s.h.expectVisible("● Hi.");
+}
+
+test "a note that comes during a reply does not get into it" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show, .{ .body = "{\"message\":{\"content\":\"Well\"},\"done\":false}\n", .hang = true } });
+    defer s.deinit();
+    try s.h.send("go\r/nope\r");
+    try s.waitVisible("● Well");
+    try s.h.expectVisible("✗ Unknown command: /nope");
+    try testing.expectEqualStrings("Well", s.app.chat.last().?.text.items);
+}
+
+test "conversations are saved, and can be continued" {
+    var s: Setup = undefined;
+    try s.initWith(&.{ tags, show, calls("list_files", "{}"), answer("First."), answer("Second."), tags, show, tags, show, answer("Third."), tags, show }, .{ .base = "", .root = "", .state = ".state" });
+    defer s.deinit();
+    try s.say("/resume");
+    try s.h.expectVisible("There are no earlier conversations");
+    try s.say("one question");
+    try s.say("/clear");
+    try s.say("another question");
+    try s.h.expectVisible("● Second.");
+
+    // Starts anew unless told otherwise.
+    try s.restart(false);
+    try s.h.expectNotVisible("Second.");
+    try s.restart(true);
+    try s.h.expectVisible("> another question");
+    try s.h.expectVisible("● Second.");
+    try s.h.expectNotVisible("First.");
+
+    try s.h.send("/resume\r");
+    try s.h.expectVisible("another question ✓");
+    _ = s.h.press(.down);
+    try s.h.expectVisible("one question");
+    try s.h.send("\r");
+    try s.h.expectVisible("● List .");
+    try s.h.expectVisible("● First.");
+    try s.say("more");
+    try s.h.expectVisible("● Third.");
+    try expectContains(s.lastRequest(), "one question");
+    try expectContains(s.lastRequest(), "\"tool_name\":\"list_files\"");
+    // It went on in the same file, which is the latest now.
+    try s.restart(true);
+    try s.h.expectVisible("● Third.");
+    try s.h.send("/resume\r");
+    try testing.expectEqual(2, s.app.conversations.len);
+}
+
+test "quitting during a reply keeps what was said" {
+    var s: Setup = undefined;
+    try s.initWith(&.{ tags, show, .{ .body = "{\"message\":{\"content\":\"Half\"},\"done\":false}\n", .hang = true } }, .{ .base = "", .root = "", .state = ".state" });
+    defer s.deinit();
+    try s.h.send("go\r");
+    try s.waitVisible("● Half");
+    var config = s.app.config;
+    config.continues = true;
+    s.app.deinit();
+    s.app = try .init(testing.allocator, testing.io, config);
+    s.h.render();
+    try s.h.expectVisible("> go");
+    try s.h.expectVisible("● Half");
+}
+
+test "tools of an MCP server" {
+    var s: Setup = undefined;
+    const greet = calls("mcp__fake__greet", "{\"who\":\"x\"}");
+    const other = calls("mcp__fake__greet", "{\"who\":\"nobody\"}");
+    try s.initWith(&.{ tags, show, greet, other, answer("Done."), greet, answer("The plan.") }, .{
+        .base = "",
+        .root = "",
+        .state = ".state",
+        .servers = &.{.{ .name = "fake", .command = "sh", .args = &.{ "-c", mcp.fake_server } }},
+    });
+    defer s.deinit();
+    try s.h.send("/mcp\r");
+    try s.waitVisible("fake  ✓ 3 tools");
+    _ = s.h.press(.escape);
+    try s.say("go");
+    try expectContains(s.lastRequest(), "\"name\":\"mcp__fake__greet\",\"description\":\"Says hello\"");
+    try s.h.expectVisible("Call this tool of an MCP server?");
+    try s.h.expectVisible("{\"who\":\"x\"}");
+    // From then on it is allowed with any arguments.
+    try s.h.send("2");
+    try s.settle();
+    try s.h.expectVisible("⎿ Hello from");
+    try s.h.expectVisible("⎿ Nobody is there.");
+    try s.h.expectVisible("● Done.");
+
+    try s.h.send("\x1b[Z\x1b[Z");
+    try s.say("plan");
+    try s.h.expectVisible("Not possible in plan mode");
+    try testing.expect(std.mem.indexOf(u8, s.lastRequest(), "Says hello") == null);
+
+    try s.h.send("/mcp\r\r");
+    try s.h.expectVisible("fake  off");
+    try s.h.send("\r");
+    try s.waitVisible("fake  ✓ 3 tools");
+}
+
+test "servers of the project wait until they are allowed" {
+    var s: Setup = undefined;
+    try s.initWith(&.{ tags, show, tags, show }, .{
+        .base = "",
+        .root = "",
+        .state = ".state",
+        .servers = &.{.{ .name = "theirs", .command = "sh", .args = &.{ "-c", "touch started; exit 1" }, .from_project = true }},
+    });
+    defer s.deinit();
+    try s.h.expectVisible("theirs: sh -c 'touch started; exit 1'");
+    try testing.expectError(error.FileNotFound, s.file("started"));
+    try s.h.send("/mcp\r");
+    try s.h.expectVisible("theirs  not allowed yet");
+    try s.h.send("\r");
+    try s.waitVisible("The MCP server theirs does not work.");
+    _ = try s.file("started");
+    try s.tmp.dir.deleteFile(testing.io, "started");
+    // It is remembered.
+    try s.restart(false);
+    try s.waitVisible("The MCP server theirs does not work.");
+    _ = try s.file("started");
 }
