@@ -609,7 +609,7 @@ test "a server and its tools" {
         try testing.expectEqualStrings("Unknown tool (error -32602)", server.call(a, "none", "{}").text);
 
         // One that is stopped does not get in the way of the next.
-        const job: *tools.Job = try .start(testing.allocator, testing.io, root, .{ .name = "mcp__fake__hang", .args = "{}" }, .{ .server = server, .own_name = "hang" });
+        const job: *tools.Job = try .start(testing.allocator, testing.io, root, .off, .{ .name = "mcp__fake__hang", .args = "{}" }, .{ .server = server, .own_name = "hang" });
         try testing.io.sleep(.fromMilliseconds(50), .awake);
         try testing.expect(!job.isDone());
         job.destroy();

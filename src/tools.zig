@@ -4,6 +4,7 @@ const std = @import("std");
 const zui = @import("zui");
 const clean = @import("clean.zig");
 const mcp = @import("mcp.zig");
+const Sandbox = @import("sandbox.zig").Sandbox;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -179,12 +180,12 @@ fn plan(arena: Allocator, io: Io, root: []const u8, call: Call) !Change {
 
 /// Runs a call to its end. The result says what went wrong, for the model to
 /// try something else.
-pub fn run(arena: Allocator, io: Io, root: []const u8, call: Call) Result {
-    return runTool(arena, io, root, call) catch |err|
+pub fn run(arena: Allocator, io: Io, root: []const u8, sandbox: Sandbox, call: Call) Result {
+    return runTool(arena, io, root, sandbox, call) catch |err|
         .{ .text = explain(arena, err) catch "Out of memory", .ok = false };
 }
 
-fn runTool(arena: Allocator, io: Io, root: []const u8, call: Call) !Result {
+fn runTool(arena: Allocator, io: Io, root: []const u8, sandbox: Sandbox, call: Call) !Result {
     const tool = call.tool() orelse return error.UnknownTool;
     const result: Result = switch (tool) {
         .read_file => try readFile(arena, io, root, try parse(ReadArgs, arena, call)),
@@ -196,7 +197,7 @@ fn runTool(arena: Allocator, io: Io, root: []const u8, call: Call) !Result {
             try replaceFile(io, change);
             break :blk .{ .text = if (change.exists) "The file was changed." else "The file was created." };
         },
-        .bash => try bash(arena, io, root, try parse(BashArgs, arena, call)),
+        .bash => try bash(arena, io, root, sandbox, try parse(BashArgs, arena, call)),
     };
     return .{ .text = try clean.clipped(arena, try clean.plain(arena, result.text), max_result), .ok = result.ok };
 }
@@ -382,7 +383,7 @@ fn search(arena: Allocator, io: Io, root: []const u8, args: SearchArgs) !Result 
     const target = if (std.mem.eql(u8, path, root)) "." else if (below) path[root.len + 1 ..] else path;
     try argv.appendSlice(arena, &.{ "-e", args.pattern, "--", target });
 
-    const output = try spawn(arena, io, root, argv.items, 30);
+    const output = try spawn(arena, io, root, argv.items, null, 30);
     if (output.text.len == 0 and output.code == 1) return .{ .text = "No matches." };
     if (output.code) |code| if (code > 1 and output.text.len == 0) return .{ .text = "grep failed. Check the pattern and the path.", .ok = false };
     if (!std.mem.eql(u8, target, ".")) return .{ .text = output.text };
@@ -390,10 +391,12 @@ fn search(arena: Allocator, io: Io, root: []const u8, args: SearchArgs) !Result 
     return .{ .text = if (std.mem.startsWith(u8, text, "./")) text[2..] else text };
 }
 
-fn bash(arena: Allocator, io: Io, root: []const u8, args: BashArgs) !Result {
+fn bash(arena: Allocator, io: Io, root: []const u8, sandbox: Sandbox, args: BashArgs) !Result {
+    if (try sandbox.refusal(arena)) |text| return .{ .ok = false, .text = text };
     const seconds = std.math.clamp(args.timeout, 1, 600);
     // The outer shell joins both outputs in the order they were written.
-    const output = try spawn(arena, io, root, &.{ "/bin/sh", "-c", "exec bash -c \"$1\" 2>&1", "sh", args.command }, seconds);
+    const plain = [_][]const u8{ "/bin/sh", "-c", "exec bash -c \"$1\" 2>&1", "sh", args.command };
+    const output = try spawn(arena, io, root, if (sandbox == .on) try sandbox.on.command(arena, &plain, .{}) else &plain, if (sandbox == .on) &sandbox.on.env else null, seconds);
     // Clipped here, so that the note at the end is kept.
     const text = try clean.clipped(arena, std.mem.trimEnd(u8, output.text, " \n"), max_result - 200);
     const gap = if (text.len > 0) "\n" else "";
@@ -414,10 +417,11 @@ const Output = struct {
 
 /// Runs a program in a process group of its own, so that all it started can
 /// be stopped with it.
-fn spawn(arena: Allocator, io: Io, cwd: []const u8, argv: []const []const u8, seconds: u32) !Output {
+fn spawn(arena: Allocator, io: Io, cwd: []const u8, argv: []const []const u8, env: ?*const std.process.Environ.Map, seconds: u32) !Output {
     var child = try std.process.spawn(io, .{
         .argv = argv,
         .cwd = .{ .path = cwd },
+        .environ_map = env,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .ignore,
@@ -454,6 +458,7 @@ pub const Job = struct {
     io: Io,
     arena: std.heap.ArenaAllocator,
     root: []const u8,
+    sandbox: Sandbox,
     call: Call,
     /// Where the tool is, if it is not one of those here.
     remote: ?mcp.Remote,
@@ -461,17 +466,17 @@ pub const Job = struct {
     done: std.atomic.Value(bool) = .init(false),
     future: Io.Future(void) = undefined,
 
-    pub fn start(gpa: Allocator, io: Io, root: []const u8, call: Call, remote: ?mcp.Remote) !*Job {
+    pub fn start(gpa: Allocator, io: Io, root: []const u8, sandbox: Sandbox, call: Call, remote: ?mcp.Remote) !*Job {
         const job = try gpa.create(Job);
         errdefer gpa.destroy(job);
-        job.* = .{ .gpa = gpa, .io = io, .arena = .init(gpa), .root = root, .call = call, .remote = remote };
+        job.* = .{ .gpa = gpa, .io = io, .arena = .init(gpa), .root = root, .sandbox = sandbox, .call = call, .remote = remote };
         job.future = try io.concurrent(work, .{job});
         return job;
     }
 
     fn work(job: *Job) void {
         const arena = job.arena.allocator();
-        job.result = if (job.remote) |remote| remote.server.call(arena, remote.own_name, job.call.args) else run(arena, job.io, job.root, job.call);
+        job.result = if (job.remote) |remote| remote.server.call(arena, remote.own_name, job.call.args) else run(arena, job.io, job.root, job.sandbox, job.call);
         job.done.store(true, .release);
     }
 
@@ -511,7 +516,7 @@ const Fixture = struct {
     }
 
     fn do(self: *Fixture, name: []const u8, args: []const u8) Result {
-        return run(self.arena.allocator(), testing.io, self.root, .{ .name = name, .args = args });
+        return run(self.arena.allocator(), testing.io, self.root, .off, .{ .name = name, .args = args });
     }
 
     fn accessOf(self: *Fixture, name: []const u8, args: []const u8) Access {
@@ -652,7 +657,7 @@ test "a job can be stopped" {
     var f: Fixture = try .init();
     defer f.deinit();
     const started = Io.Clock.awake.now(testing.io).toMilliseconds();
-    const job: *Job = try .start(testing.allocator, testing.io, f.root, .{ .name = "bash", .args = "{\"command\":\"sleep 30\"}" }, null);
+    const job: *Job = try .start(testing.allocator, testing.io, f.root, .off, .{ .name = "bash", .args = "{\"command\":\"sleep 30\"}" }, null);
     try testing.io.sleep(.fromMilliseconds(100), .awake);
     try testing.expect(!job.isDone());
     job.destroy();

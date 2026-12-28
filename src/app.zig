@@ -12,6 +12,7 @@ const keys_mod = @import("keys.zig");
 const mcp = @import("mcp.zig");
 const client = @import("client.zig");
 const provider = @import("provider.zig");
+const Sandbox = @import("sandbox.zig").Sandbox;
 const settings_mod = @import("settings.zig");
 const store = @import("store.zig");
 const tools = @import("tools.zig");
@@ -56,6 +57,7 @@ pub const Config = struct {
     environ: ?*const std.process.Environ.Map = null,
     keys: keys_mod.Keys = .{},
     clipboard: Clipboard = .{},
+    sandbox: Sandbox = .off,
 };
 
 /// An MCP server, running or not.
@@ -300,6 +302,7 @@ pub const App = struct {
             if (self.conversations.len > 0) try self.open(self.conversations[0].id) else try self.say(.note, "There is no earlier conversation in this directory.", .{});
         }
         for (config.problems) |problem| try self.say(.failure, "{s}", .{problem});
+        if (config.sandbox == .broken) try self.say(.failure, "{s}", .{(try config.sandbox.refusal(arena)).?});
         try self.initServers();
         const saved = self.accounts.get(self.provider).model;
         self.config.model = if (config.model.len > 0) config.model else saved;
@@ -1514,6 +1517,18 @@ pub const App = struct {
             \\System: {t}
             \\
         , .{ self.config.root, @import("builtin").os.tag });
+        if (self.config.sandbox == .on) {
+            try out.appendSlice(arena,
+                \\
+                \\Commands run in a sandbox. Only the working directory can be written, the rest of the home directory is hidden, and settings in .git cannot be changed. The network only reaches these domains, over HTTP and HTTPS:
+            );
+            for (self.config.sandbox.on.options.config.domains) |domain| try out.print(arena, " {s}", .{domain});
+            try out.appendSlice(arena,
+                \\
+                \\If a command fails because of that, say so. The user can allow more in sandbox.json.
+                \\
+            );
+        }
         if (self.mode == .plan) try out.appendSlice(arena,
             \\
             \\You are in plan mode. You can look at the project but not change anything. Find out what is needed, then present a short plan and wait.
@@ -1654,7 +1669,7 @@ pub const App = struct {
 
     fn runCall(self: *App, i: usize) !void {
         const entry = &self.chat.entries.items[i];
-        const job: *tools.Job = try .start(self.gpa, self.io, self.config.root, entry.call, self.remoteTool(entry.call.name));
+        const job: *tools.Job = try .start(self.gpa, self.io, self.config.root, self.config.sandbox, entry.call, self.remoteTool(entry.call.name));
         entry.state = .running;
         self.phase = .{ .running = .{ .job = job, .entry = i } };
     }
@@ -1957,7 +1972,7 @@ pub const App = struct {
         const x = buf.setString(inner.x, inner.y, if (changes)
             "Make this change?"
         else if (tool == .bash)
-            "Run this command?"
+            (if (self.config.sandbox == .off) "Run this command, without a sandbox?" else "Run this command?")
         else if (tool == null)
             "Call this tool of an MCP server?"
         else

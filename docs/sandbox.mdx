@@ -1,0 +1,64 @@
+---
+title: Sandbox
+description: What the commands of the model can reach, and how to allow more.
+icon: box
+---
+
+On Linux, the commands that the model runs are boxed in, also those that you approve:
+
+| In the sandbox | |
+| --- | --- |
+| The project | Can be read and written, except for `.git/hooks`, `.git/config` and the settings in `.claude`, which can only be read |
+| The system, such as `/usr` and `/etc` | Can be read |
+| Your home directory | Is not there. The directories of your `PATH` are, and can be read |
+| Environment variables | Only the usual ones, such as `PATH` and `LANG`, so no keys |
+| The network | Only HTTP and HTTPS to the domains below. Not this computer, and not your own network |
+
+A command that writes to the home directory writes to one that belongs to the sandbox of this project, so that caches last. It is in `~/.local/state/agent-tui/sandbox`.
+
+It needs [bubblewrap](https://github.com/containers/bubblewrap), which is the package `bubblewrap` in most distributions. Without it, commands do not run at all.
+
+These domains are allowed: `github.com`, `api.github.com`, `codeload.github.com`, `*.githubusercontent.com`, `registry.npmjs.org`, `registry.yarnpkg.com`, `pypi.org`, `files.pythonhosted.org`, `crates.io`, `index.crates.io`, `static.crates.io`, `proxy.golang.org`, `sum.golang.org` and `ziglang.org`.
+
+## Allow more
+
+Put it in `~/.config/agent-tui/sandbox.json`, or below `$XDG_CONFIG_HOME`. A project cannot change it.
+
+```json
+{
+  "network": { "allow": ["example.com", "*.example.org"] },
+  "mounts": [
+    { "path": "~/.gitconfig" },
+    { "path": "~/.rustup" },
+    { "path": "~/data", "mode": "rw", "dest": "/data" }
+  ],
+  "env": ["NODE_ENV"]
+}
+```
+
+| Field | What it does |
+| --- | --- |
+| `network.allow` | More domains. `*.example.org` stands for those below it, but not for `example.org` |
+| `network.defaults` | `false` takes the domains above away |
+| `mounts` | More files and directories. They can only be read, unless `mode` is `rw` |
+| `env` | More environment variables |
+| `enabled` | `false` turns the sandbox off |
+
+`git commit` needs your name, so you may want `~/.gitconfig` as above. Tools that you installed in your home directory may need more than what is in the `PATH`, such as `~/.rustup`.
+
+Changes count from the next start. To try something out:
+
+```bash
+agent-tui sandbox curl https://example.com
+```
+
+`--no-sandbox` turns it off for once. A question then says that the command runs without a sandbox.
+
+## What it does not do
+
+- It limits the damage of a model that is wrong or was misled. It is no protection against software that breaks out through a hole in the kernel.
+- What a command can read, it can also send to an allowed domain.
+- A command can change files of the project that you run later, such as a `Makefile`. Look at the changes first.
+- [MCP servers](/mcp) run outside of it.
+- There is none on macOS yet, so commands need `--no-sandbox` there.
+- In a git work tree, git does not work in the sandbox unless you allow the directory of the main one.

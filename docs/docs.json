@@ -32,7 +32,7 @@
       {
         "group": "Guide",
         "icon": "book-open",
-        "pages": ["providers", "permissions", "instructions", "conversations", "mcp", "remote"]
+        "pages": ["providers", "permissions", "sandbox", "instructions", "conversations", "mcp", "remote"]
       },
       {
         "group": "Reference",

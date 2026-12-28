@@ -19,7 +19,7 @@ The project is the directory you started in. Links that lead out of it count as 
 What you allowed is forgotten when you quit, except which MCP servers may start.
 
 <Warning>
-  There is no sandbox. A command you approve can do whatever you can, and so can an MCP server.
+  Commands run in a [sandbox](/sandbox), but an MCP server can do whatever you can.
 </Warning>
 
 ## Modes
@@ -36,7 +36,7 @@ What you allowed is forgotten when you quit, except which MCP servers may start.
 While a question is open, `shift-tab` answers it with yes and changes the mode: to accept edits if it is about a file in the project, and otherwise to auto.
 
 <Warning>
-  In auto mode the model runs any command it wants, and what it reads may mislead it. Use it where nothing can be lost, such as in a container.
+  In auto mode the model runs any command it wants, and what it reads may mislead it. The [sandbox](/sandbox) limits commands, but not changes to files outside of the project or MCP tools, which are also not asked for.
 </Warning>
 
 ## Tools

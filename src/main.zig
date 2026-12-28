@@ -6,11 +6,13 @@ const clipboard = @import("clipboard.zig");
 const keys_mod = @import("keys.zig");
 const mcp = @import("mcp.zig");
 const ollama = @import("ollama.zig");
+const sandbox_mod = @import("sandbox.zig");
 const settings_mod = @import("settings.zig");
 const App = app_mod.App;
 
 const usage =
     \\Usage: agent-tui [--continue] [--model <name>] [--host <address>] [--context <tokens>]
+    \\       agent-tui sandbox <command> [arguments]    Run a command in the sandbox
     \\
     \\A coding agent in your terminal, for models that run in Ollama or at one
     \\of 24 other providers, such as Anthropic, OpenAI and Google. It works on
@@ -24,6 +26,7 @@ const usage =
     \\                        Ollama $AGENT_TUI_MODEL or the first in its list
     \\  --host <address>      Use Ollama, at this address. Without it, Ollama is
     \\                        at $OLLAMA_HOST or 127.0.0.1:11434
+    \\  --no-sandbox          Run commands without the sandbox
     \\  --context <tokens>    Size of the context. By default 32768 for Ollama,
     \\                        where more needs more memory, and at most 200000
     \\                        for the others. A size that you set for a model
@@ -46,12 +49,54 @@ fn userDir(arena: std.mem.Allocator, env: *const std.process.Environ.Map, variab
     return try std.fs.path.join(arena, &.{ home, in_home, "agent-tui" });
 }
 
+fn startSandbox(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, root: []const u8, problems: *std.ArrayList([]const u8)) !sandbox_mod.Sandbox {
+    var config: sandbox_mod.Config = .{};
+    // Only the user's own. A project must not open its own box.
+    if (try userDir(arena, env, "XDG_CONFIG_HOME", ".config")) |dir| {
+        config = try sandbox_mod.readConfig(arena, io, try std.fs.path.join(arena, &.{ dir, "sandbox.json" }), env.get("HOME") orelse "", problems);
+    }
+    const state = try userDir(arena, env, "XDG_STATE_HOME", ".local/state");
+    return .start(arena, io, .{
+        .config = config,
+        .root = root,
+        .env = env,
+        .home_store = if (state) |dir| try sandbox_mod.homeStore(arena, dir, root) else "",
+    });
+}
+
+/// `agent-tui sandbox`, to try out what works in it.
+fn runInSandbox(init: std.process.Init, argv: []const []const u8) !void {
+    const arena = init.arena.allocator();
+    if (argv.len == 0) fail("sandbox needs a command", .{});
+    var problems: std.ArrayList([]const u8) = .empty;
+    const root = try std.Io.Dir.cwd().realPathFileAlloc(init.io, ".", arena);
+    const sandbox = try startSandbox(arena, init.io, init.environ_map, root, &problems);
+    for (problems.items) |problem| std.debug.print("agent-tui: {s}\n", .{problem});
+    const box = switch (sandbox) {
+        .on => |box| box,
+        .off => fail("the sandbox is turned off in sandbox.json", .{}),
+        .broken => |reason| fail("{s}.", .{reason}),
+    };
+    var child = try std.process.spawn(init.io, .{ .argv = try box.command(arena, argv, .{}), .environ_map = &box.env });
+    const term = try child.wait(init.io);
+    sandbox.stop();
+    std.process.exit(if (term == .exited) term.exited else 1);
+}
+
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const io = init.io;
     const env = init.environ_map;
     const args = try init.minimal.args.toSlice(arena);
 
+    if (args.len > 1 and std.mem.eql(u8, args[1], sandbox_mod.init_command)) {
+        // Whatever is wrong here must not end in running without limits.
+        const code = @import("sandbox_init.zig").run(io, args[2..]) catch |err| fail("the sandbox cannot be set up ({t})", .{err});
+        std.process.exit(code);
+    }
+    if (args.len > 1 and std.mem.eql(u8, args[1], "sandbox")) return runInSandbox(init, args[2..]);
+
+    var no_sandbox = false;
     var host = env.get("OLLAMA_HOST") orelse "";
     var model: []const u8 = "";
     var context: ?usize = null;
@@ -69,6 +114,10 @@ pub fn main(init: std.process.Init) !void {
         if (is(arg, "--version")) return std.Io.File.stdout().writeStreamingAll(io, version ++ "\n");
         if (is(arg, "-c") or is(arg, "--continue")) {
             continues = true;
+            continue;
+        }
+        if (is(arg, "--no-sandbox")) {
+            no_sandbox = true;
             continue;
         }
         const known = is(arg, "-m") or is(arg, "--model") or is(arg, "--host") or is(arg, "--context");
@@ -108,6 +157,8 @@ pub fn main(init: std.process.Init) !void {
         } else |err| try problems.append(arena, try std.fmt.allocPrint(arena, "Cannot read {s} ({t}). It is left as it is, and what you set is not saved.", .{ path, err }));
     }
     try mcp.readConfig(arena, io, ".mcp.json", true, &servers, &problems);
+    const sandbox = if (no_sandbox) .off else try startSandbox(arena, io, env, root, &problems);
+    defer sandbox.stop();
     if (wants_ollama) settings.provider = .ollama;
     if (model.len == 0 and settings.provider == .ollama) model = env.get("AGENT_TUI_MODEL") orelse "";
     var config: app_mod.Config = .{
@@ -126,6 +177,7 @@ pub fn main(init: std.process.Init) !void {
         .environ = env,
         .keys = keys,
         .clipboard = try .detect(arena, env),
+        .sandbox = sandbox,
     };
     for ([_][]const u8{ "AGENTS.md", "CLAUDE.md" }) |name| {
         const text = cwd.readFileAlloc(io, name, arena, .limited(1024 * 1024)) catch continue;
@@ -162,6 +214,8 @@ test {
     _ = app_mod;
     _ = mcp;
     _ = settings_mod;
+    _ = sandbox_mod;
+    _ = @import("sandbox_init.zig");
     _ = @import("client.zig");
     _ = @import("compatible.zig");
     _ = @import("provider.zig");

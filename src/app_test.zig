@@ -158,7 +158,7 @@ test "a command waits for a yes" {
     try s.init(&.{ tags, show, touch, touch, answer("Done.") });
     defer s.deinit();
     try s.say("go");
-    try s.h.expectVisible("Run this command?");
+    try s.h.expectVisible("Run this command, without a sandbox?");
     try s.h.expectVisible("● Bash echo made >> made; echo out");
     try testing.expectError(error.FileNotFound, s.file("made"));
     // Neither text nor a paste is an answer.

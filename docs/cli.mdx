@@ -5,7 +5,8 @@ icon: terminal
 ---
 
 ```bash
-agent-tui [--continue] [--model <name>] [--host <address>] [--context <tokens>]
+agent-tui [--continue] [--model <name>] [--host <address>] [--context <tokens>] [--no-sandbox]
+agent-tui sandbox <command> [arguments]
 ```
 
 | Option | What it does |
@@ -14,6 +15,8 @@ agent-tui [--continue] [--model <name>] [--host <address>] [--context <tokens>]
 | `-m`, `--model <name>` | The model. Otherwise the one you chose last, or for Ollama the first in its list |
 | `--host <address>` | Use Ollama at this address, whatever `/settings` says. Without it, Ollama is at `127.0.0.1:11434` |
 | `--context <tokens>` | Size of the context, at least 4096. For Ollama 32768 by default, and more needs more memory. For the [others](/providers) what the model takes, but at most 200000 by default. A size set with [`/context`](/providers#context) comes first |
+| `--no-sandbox` | Run commands without the [sandbox](/sandbox) |
+| `sandbox <command>` | Run a command in the sandbox of this directory, to try out what works |
 | `-h`, `--help` | Show the help |
 | `--version` | Show the version |
 
