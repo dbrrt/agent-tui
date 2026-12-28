@@ -1,0 +1,29 @@
+---
+title: Conversations
+description: Go on where you left off, and keep long ones within the context.
+icon: message-square
+---
+
+Conversations are saved as they go, for each directory.
+
+| To | Use |
+| --- | --- |
+| Open the last one of this directory | `agent-tui --continue` |
+| Choose from all of this directory | `/resume` |
+| Start a new one, and keep the old | `/clear` |
+
+If two terminals continue the same conversation, the last one to write wins.
+
+## Long conversations
+
+The bar at the bottom shows how much of the context is used. When it is four fifths full, the conversation is replaced with a summary and the work goes on. `/compact` does this earlier.
+
+`--context` sets the size, 32768 tokens by default. More needs more memory.
+
+## Where they are
+
+They are in `~/.local/state/agent-tui/conversations`, or in `agent-tui/conversations` below `$XDG_STATE_HOME`.
+
+<Warning>
+  They hold everything the model saw, including the contents of files, and stay until you delete them. Only you can read them.
+</Warning>

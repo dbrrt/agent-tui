@@ -1,0 +1,38 @@
+---
+title: Another machine
+description: Use the Ollama of another computer through an SSH tunnel.
+icon: network
+---
+
+`scripts/remote.sh` in the repository starts agent-tui in the current directory, with the model on another machine:
+
+```bash
+scripts/remote.sh mac-mini.local                 # Any host that ssh knows
+scripts/remote.sh me@192.168.1.10 --model qwen3  # The rest goes to agent-tui
+```
+
+It opens an SSH tunnel to Ollama on that machine and closes it at the end. Your files stay here, and commands run here. What the model reads goes to that machine.
+
+Nothing has to be opened to the network, which matters because Ollama has no password.
+
+## Settings
+
+| Variable | What it does |
+| --- | --- |
+| `AGENT_TUI_REMOTE` | The host, when the first argument is not one |
+| `AGENT_TUI_REMOTE_PORT` | The port of Ollama on that machine, 11434 by default |
+
+In the repository, `just dev-remote` builds first and also reads them from a `.env` file:
+
+```bash
+echo 'AGENT_TUI_REMOTE=mac-mini.local' > .env
+just dev-remote
+```
+
+## Without the script
+
+If you can reach Ollama already, give its address:
+
+```bash
+agent-tui --host 192.168.1.10:11434
+```

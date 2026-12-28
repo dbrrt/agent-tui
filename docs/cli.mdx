@@ -1,0 +1,31 @@
+---
+title: Command line
+description: Options and environment variables of agent-tui.
+icon: terminal
+---
+
+```bash
+agent-tui [--continue] [--model <name>] [--host <address>] [--context <tokens>]
+```
+
+| Option | What it does |
+| --- | --- |
+| `-c`, `--continue` | Go on with the last conversation in this directory |
+| `-m`, `--model <name>` | The model. Otherwise the first one that Ollama lists |
+| `--host <address>` | Where Ollama is, `127.0.0.1:11434` by default |
+| `--context <tokens>` | Size of the context, 32768 by default and at least 4096. More needs more memory |
+| `-h`, `--help` | Show the help |
+| `--version` | Show the version |
+
+## Environment variables
+
+An option wins over its variable.
+
+| Variable | What it does |
+| --- | --- |
+| `AGENT_TUI_MODEL` | The model, like `--model` |
+| `OLLAMA_HOST` | Where Ollama is, like `--host` |
+| `XDG_CONFIG_HOME` | Where the configuration is, `~/.config` by default |
+| `XDG_STATE_HOME` | Where conversations and logs are, `~/.local/state` by default |
+
+[Another machine](/remote#settings) has the variables of `scripts/remote.sh`.

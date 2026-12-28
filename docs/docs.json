@@ -1,0 +1,47 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "name": "agent-tui",
+  "description": "A coding agent in your terminal, for models that run on your own machine.",
+  "theme": "linden",
+  "version": 2,
+  "colors": {
+    "primary": "#0B6A85",
+    "light": "#29B8DB"
+  },
+  "icons": { "library": "lucide" },
+  "logo": "/favicon.svg",
+  "favicon": "/favicon.svg",
+  "seo": {
+    "metatags": { "canonical": "https://dbrrt.github.io/agent-tui" }
+  },
+  "navbar": {
+    "links": [
+      { "type": "github", "href": "https://github.com/dbrrt/agent-tui" }
+    ]
+  },
+  "footer": {
+    "socials": { "github": "https://github.com/dbrrt/agent-tui" }
+  },
+  "navigation": {
+    "groups": [
+      {
+        "group": "Getting started",
+        "icon": "rocket",
+        "pages": ["index", "quickstart"]
+      },
+      {
+        "group": "Guide",
+        "icon": "book-open",
+        "pages": ["permissions", "instructions", "conversations", "mcp", "remote"]
+      },
+      {
+        "group": "Reference",
+        "icon": "terminal",
+        "pages": ["keys", "cli", "limits"]
+      }
+    ]
+  },
+  "contextual": {
+    "options": ["copy", "view"]
+  }
+}

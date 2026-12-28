@@ -1,0 +1,16 @@
+---
+title: Project instructions
+description: Tell the model how to work on your project.
+icon: file-text
+---
+
+Put instructions for the model in an `AGENTS.md` in the project. Without one, `CLAUDE.md` is read. Only the directory you start in is searched.
+
+`/init` asks the model to look at the project and write the file. If there is one already, it is improved.
+
+```markdown AGENTS.md
+Run the tests with `npm test`.
+Source is in `src/`. Do not edit `dist/`, it is generated.
+```
+
+The file is read when agent-tui starts, so restart it after a change. It goes with every request and takes up context. A long file is cut to about a quarter of the context.

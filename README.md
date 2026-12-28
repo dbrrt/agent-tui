@@ -126,4 +126,6 @@ Links that lead out of the project count as outside. There is no sandbox: a comm
 
 ## Development
 
+The [documentation](https://dbrrt.github.io/agent-tui/) is in `docs/`, built with [OpenMint](https://github.com/dbrrt/openmint). `omint dev docs` shows it locally.
+
 `just dev` builds and starts it, `just test` runs the tests, and `just` lists the rest.

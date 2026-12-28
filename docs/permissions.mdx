@@ -1,0 +1,42 @@
+---
+title: Permissions
+description: What the model may do on its own, and when it has to ask.
+icon: shield-check
+---
+
+| Action | Permission |
+| --- | --- |
+| Read, list and search files in the project | Without asking |
+| Change files in the project | Asks and shows the diff, unless you accept edits |
+| Anything outside of the project, or a change in `.git` | Asks |
+| Shell commands | Asks every time, unless you allowed exactly the same one before |
+| Tools of [MCP servers](/mcp) | Asks, unless you allowed that tool before |
+
+The project is the directory you started in. Links that lead out of it count as outside.
+
+What you allowed is forgotten when you quit, except which MCP servers may start.
+
+<Warning>
+  There is no sandbox. A command you approve can do whatever you can, and so can an MCP server.
+</Warning>
+
+## Modes
+
+`shift-tab` switches between three modes:
+
+| Mode | What it does |
+| --- | --- |
+| Ask before edits | Shows each diff and waits for your answer. This is the default |
+| Accept edits | Changes files in the project without asking. Shell commands still ask |
+| Plan only | The model can read and search, but has no tools to change files, run commands or call MCP servers |
+
+## Tools
+
+| Tool | What it does |
+| --- | --- |
+| `read_file` | Reads a text file, 500 lines at a time by default |
+| `list_files` | Lists files below a directory, without hidden and build directories |
+| `search` | Searches file contents with an extended regular expression |
+| `edit_file` | Replaces text in a file |
+| `write_file` | Creates a file, or replaces all of it |
+| `bash` | Runs a shell command, for 120 seconds by default and 600 at most |

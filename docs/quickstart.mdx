@@ -1,0 +1,59 @@
+---
+title: Quickstart
+description: Build agent-tui, start it in a project and ask for a change.
+icon: rocket
+---
+
+## Install
+
+You need [Zig 0.16.0](https://ziglang.org/download/) and [Ollama](https://ollama.com), with a model that can call tools.
+
+```bash
+git clone https://github.com/dbrrt/agent-tui.git
+cd agent-tui
+zig build -Doptimize=ReleaseSafe
+```
+
+The program is `zig-out/bin/agent-tui`. Copy it to a folder on your `PATH`:
+
+```bash
+install -Dm755 zig-out/bin/agent-tui ~/.local/bin/agent-tui
+```
+
+Zig 0.17 cannot build it yet. With [proto](https://moonrepo.dev/proto), `proto install` in the repository gets the right version.
+
+<Info>
+  agent-tui is tested on Linux. It also builds for macOS.
+</Info>
+
+## Ask for a change
+
+<Steps>
+  <Step title="Start it in your project">
+    ```bash
+    cd my-project
+    agent-tui
+    ```
+
+    It works on the directory you start it in, and takes the first model that Ollama lists. `/model` shows the others.
+  </Step>
+  <Step title="Say what you want">
+    Type a message and press `enter`. The model reads and searches the project without asking.
+  </Step>
+  <Step title="Look at the diff">
+    Before a file changes, you see the diff and choose. `enter` confirms, and `esc` declines so that you can say what to do instead.
+  </Step>
+  <Step title="Let it run the tests">
+    Shell commands wait for your answer too. The model sees their output and goes on from there.
+  </Step>
+</Steps>
+
+![The tests pass, and the model explains the three problems it fixed](/images/answer.webp)
+
+You can type while the model works. The message waits for its turn. `esc` stops the model.
+
+## Next
+
+- `/init` writes an [`AGENTS.md`](/instructions) that describes the project to the model.
+- `agent-tui --continue` goes on with the [last conversation](/conversations) in the directory.
+- `/` lists the [commands](/keys#commands).

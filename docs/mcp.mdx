@@ -1,0 +1,45 @@
+---
+title: MCP servers
+description: Add tools from servers that run as a program.
+icon: plug
+---
+
+## Add a server
+
+Servers go in `.mcp.json` in the project, or in `~/.config/agent-tui/mcp.json` for all projects. If `$XDG_CONFIG_HOME` is set, the second file is in `agent-tui` below it.
+
+```json .mcp.json
+{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "some-mcp-server"],
+      "env": { "TOKEN": "${GITHUB_TOKEN}" }
+    }
+  }
+}
+```
+
+`${NAME}` and `${NAME:-default}` are filled in from the environment.
+
+If both files have a server of the same name, yours is used and not the one of the project.
+
+## Start and stop
+
+`/mcp` shows the servers, and starts and stops them.
+
+A server from `.mcp.json` does not start until you allow it in `/mcp`, and again whenever its entry changes. The command came with the project, so read it first. Your own servers start with agent-tui.
+
+agent-tui asks before the model uses a tool, unless you allowed that tool before. In [plan mode](/permissions#modes) it has none of them.
+
+<Note>
+  The definitions of the tools take up context, so a small model does better with few of them.
+</Note>
+
+## When a server does not work
+
+What servers write to their error output is in `~/.local/state/agent-tui/logs`, in a file for each server.
+
+A server has 120 seconds to start, since the first start may have to download it. A call may take 600 seconds.
+
+Servers behind a URL are not supported, nor is anything of MCP other than tools.
