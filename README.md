@@ -4,14 +4,14 @@
 [![Docs](https://img.shields.io/github/actions/workflow/status/dbrrt/agent-tui/site.yml?branch=main&label=docs)](https://dbrrt.github.io/agent-tui/)
 [![Zig 0.16.0](https://img.shields.io/badge/zig-0.16.0-f7a41d.svg)](https://ziglang.org/download/)
 
-A coding agent in your terminal, in the spirit of Claude Code. The model runs on your own machine with [Ollama](https://ollama.com), or at Anthropic, OpenAI or Google with an API key. Written in Zig with [zigtui](https://github.com/dbrrt/zigtui).
+A coding agent in your terminal, in the spirit of Claude Code. The model runs on your own machine with [Ollama](https://ollama.com), or at Anthropic, OpenAI, Google and 21 other providers with an API key. Written in Zig with [zigtui](https://github.com/dbrrt/zigtui).
 
 **[Documentation](https://dbrrt.github.io/agent-tui/)** · [Quickstart](https://dbrrt.github.io/agent-tui/quickstart) · [Keys and commands](https://dbrrt.github.io/agent-tui/keys) · [Limits](https://dbrrt.github.io/agent-tui/limits)
 
 <img src="assets/edit.png" alt="A diff, and the question whether to make this change"/>
 
 - **You decide.** It shows the diff before it changes a file, and asks before it runs a command. [Permissions](https://dbrrt.github.io/agent-tui/permissions)
-- **Any of four providers.** Ollama, Claude, GPT or Gemini, chosen in `/settings`. [Providers](https://dbrrt.github.io/agent-tui/providers)
+- **Any of 25 providers.** Ollama, Anthropic, OpenAI, Google, xAI, Mistral, DeepSeek, OpenRouter, Groq and more, chosen in `/settings`. [Providers](https://dbrrt.github.io/agent-tui/providers)
 - **Thoughts on show.** `ctrl-o` shows what a thinking model thinks, as it comes in.
 - **Conversations are kept.** Go on with an earlier one at any time. [Conversations](https://dbrrt.github.io/agent-tui/conversations)
 - **More tools.** Add MCP servers that run as a program. [MCP servers](https://dbrrt.github.io/agent-tui/mcp)

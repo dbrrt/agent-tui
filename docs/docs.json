@@ -1,7 +1,7 @@
 {
   "$schema": "https://dbrrt.github.io/openmint/docs.json",
   "name": "agent-tui",
-  "description": "A coding agent in your terminal, for models that run on your own machine or at Anthropic, OpenAI or Google.",
+  "description": "A coding agent in your terminal, for models that run on your own machine or at one of 24 providers such as Anthropic, OpenAI and Google.",
   "theme": "linden",
   "version": 2,
   "colors": {
