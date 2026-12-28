@@ -319,7 +319,7 @@ pub const Server = struct {
         const hello = try std.json.Stringify.valueAlloc(arena, .{
             .protocolVersion = protocol_version,
             .capabilities = struct {}{},
-            .clientInfo = .{ .name = "agent-tui", .version = "0.1.0" },
+            .clientInfo = .{ .name = "agent-tui", .version = "0.2.0" },
         }, .{});
         _ = try server.ask(arena, "initialize", hello, start_seconds);
         try server.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");

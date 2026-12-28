@@ -31,7 +31,7 @@ const usage =
     \\
 ;
 
-const version = "0.1.0";
+const version = "0.2.0";
 
 fn fail(comptime fmt: []const u8, args: anytype) noreturn {
     std.debug.print("agent-tui: " ++ fmt ++ "\n", args);
