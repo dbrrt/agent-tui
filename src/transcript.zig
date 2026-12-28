@@ -97,7 +97,7 @@ fn draw(pen: *Pen, entry: Entry, options: Options) void {
     switch (entry.kind) {
         .user => {
             pen.mark(0, ">", theme.accent.withBold());
-            _ = pen.text(2, entry.text.items, plain.withBold(), std.math.maxInt(usize));
+            _ = pen.text(2, entry.shown orelse entry.text.items, plain.withBold(), std.math.maxInt(usize));
         },
         .assistant => {
             const text = std.mem.trim(u8, entry.text.items, " \n");
@@ -164,7 +164,7 @@ fn drawCall(pen: *Pen, entry: Entry, options: Options) void {
         more(pen, rows - shown);
     }
 
-    const result = std.mem.trimEnd(u8, entry.text.items, " \n");
+    const result = std.mem.trimEnd(u8, entry.shown orelse entry.text.items, " \n");
     switch (entry.state) {
         .waiting => return,
         .running => {

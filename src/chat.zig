@@ -10,6 +10,8 @@ pub const Entry = struct {
     kind: Kind,
     /// What was said, or the result of a call.
     text: std.ArrayList(u8) = .empty,
+    /// `text` as it is drawn, if that is something else.
+    shown: ?[]const u8 = null,
     thinking: std.ArrayList(u8) = .empty,
     thinking_ms: i64 = 0,
 
@@ -71,6 +73,7 @@ pub const Chat = struct {
         const arena = self.arena.allocator();
         var entry: Entry = .{ .kind = kind };
         try entry.text.appendSlice(arena, text);
+        if (kind == .user) entry.shown = try clean.withoutTabs(arena, text);
         try self.entries.append(arena, entry);
         return self.last().?;
     }
@@ -89,6 +92,7 @@ pub const Chat = struct {
     pub fn finishCall(self: *Chat, entry: *Entry, state: Entry.State, result: []const u8) !void {
         entry.text.clearRetainingCapacity();
         try entry.text.appendSlice(self.arena.allocator(), result);
+        entry.shown = try clean.withoutTabs(self.arena.allocator(), result);
         entry.state = state;
     }
 

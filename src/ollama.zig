@@ -201,7 +201,7 @@ pub const Turn = struct {
             turn.failure = try std.fmt.allocPrint(arena, "Ollama: {s}", .{try clean.plain(arena, message)});
             return true;
         }
-        const thinking = try clean.plain(scratch, chunk.message.thinking orelse "");
+        const thinking = try clean.withoutTabs(scratch, try clean.plain(scratch, chunk.message.thinking orelse ""));
         const content = try clean.plain(scratch, chunk.message.content orelse "");
         if (thinking.len + content.len > 0) {
             turn.mutex.lockUncancelable(turn.io);

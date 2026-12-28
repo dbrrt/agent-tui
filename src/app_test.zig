@@ -99,6 +99,7 @@ test "a call that only reads runs without asking" {
     try s.h.expectNotVisible("I should look.");
     _ = s.h.pressWith(.{ .char = 'o' }, .{ .ctrl = true });
     try s.h.expectVisible("I should look.");
+    try s.h.expectVisible("1    one");
 }
 
 test "a command waits for a yes" {
