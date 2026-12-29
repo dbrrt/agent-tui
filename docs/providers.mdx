@@ -6,6 +6,8 @@ icon: cloud
 
 Type `/settings` to choose who runs the model:
 
+![The list of providers, with Ollama in use and the others in need of an API key](/images/settings.webp)
+
 | Provider | Models | API key |
 | --- | --- | --- |
 | Ollama | Those on your machine | None |
@@ -35,6 +37,8 @@ Type `/settings` to choose who runs the model:
 | Baseten | Open models | [app.baseten.co](https://app.baseten.co/settings/api_keys) |
 
 `enter` uses a provider, and asks for an API key if it has none. The key is checked, and then you choose a model. If it does not work, the provider you had stays in use. Hugging Face, NVIDIA, SambaNova and Novita AI list their models for any key, so there a wrong one only shows with your first message. `/model` changes the model later. It lists those of every provider that has an API key, and choosing one also changes the provider. Ollama's are only listed while Ollama is in use. `/model <name>` takes a model of the provider in use without the list, which is long at some of them. Both also work while the model is busy: the reply that is being written is finished by the old model, and the new one goes on from there. Claude and Gemini models are listed by family, such as Sonnet or Flash: `enter` shows the models of one, and `esc` goes back.
+
+![The field for an Anthropic API key, with the address to get one](/images/key.webp)
 
 `e` enters another key. `d`, pressed twice, removes it.
 

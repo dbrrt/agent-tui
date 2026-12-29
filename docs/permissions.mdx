@@ -18,6 +18,8 @@ The project is the directory you started in. Links that lead out of it count as 
 
 What you allowed is forgotten when you quit, except which MCP servers may start.
 
+![The question whether to run the tests, with four answers](/images/permission.webp)
+
 <Warning>
   Commands run in a [sandbox](/sandbox), but an MCP server can do whatever you can.
 </Warning>
@@ -34,6 +36,10 @@ What you allowed is forgotten when you quit, except which MCP servers may start.
 | Auto | Asks for nothing: files, also outside of the project, shell commands and MCP tools |
 
 While a question is open, `shift-tab` answers it with yes and changes the mode: to accept edits if it is about a file in the project, and otherwise to auto.
+
+In plan mode the model reads the project and answers with a plan:
+
+![A plan for adding sales tax, with plan mode shown below the input](/images/plan.webp)
 
 <Warning>
   In auto mode the model runs any command it wants, and what it reads may mislead it. The [sandbox](/sandbox) limits commands, but not changes to files outside of the project or MCP tools, which are also not asked for.

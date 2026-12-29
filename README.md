@@ -24,15 +24,31 @@ A coding agent in your terminal, in the spirit of Claude Code. The model runs on
 
 Bonsai 2 27B, running on a Mac mini, works out a fix:
 
-<img src="assets/thinking.png" alt="The model working out a fix and deciding to run the tests first, shown as it is written"/>
+<img src="assets/thinking.png" alt="The model going through the failed tests, shown as it is written"/>
+
+It asks before it runs a command:
+
+<img src="assets/permission.png" alt="The question whether to run the tests, with four answers"/>
 
 The answer, after running the tests:
 
-<img src="assets/answer.png" alt="The tests pass, and the model explains the three problems it fixed"/>
+<img src="assets/answer.png" alt="The tests pass, and the model explains what was wrong"/>
+
+In plan mode it changes nothing:
+
+<img src="assets/plan.png" alt="A plan for adding sales tax, with plan mode shown below the input"/>
 
 Another model can take over in the middle of the work:
 
-<img src="assets/models.png" alt="The list of models, open while the model works on failing tests"/>
+<img src="assets/models.png" alt="The list of models, open while the model writes and a message waits"/>
+
+`/resume` goes on with an earlier conversation:
+
+<img src="assets/resume.png" alt="The conversations of this directory, with their age and first message"/>
+
+`/mcp` starts and stops MCP servers:
+
+<img src="assets/mcp.png" alt="Two servers that run, and one of the project that is not allowed yet"/>
 
 `/settings` chooses the provider:
 
