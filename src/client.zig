@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const anthropic = @import("anthropic.zig");
+const claude = @import("claude.zig");
 const clean = @import("clean.zig");
 const compatible = @import("compatible.zig");
 const google = @import("google.zig");
@@ -467,6 +468,7 @@ pub const Lookup = struct {
             .anthropic => anthropic.find(lookup),
             .openai => openai.find(lookup),
             .google => google.find(lookup),
+            .claude_code => claude.find(lookup),
             else => compatible.find(lookup),
         }) catch |err| {
             lookup.failure = explain(lookup.arena.allocator(), lookup.server, err);

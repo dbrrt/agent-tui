@@ -1,0 +1,32 @@
+---
+title: Claude Code
+description: Let Claude Code do the work, from within agent-tui.
+icon: bot
+---
+
+If you have [Claude Code](https://code.claude.com), agent-tui can start it in the background and show what it says and does. It uses the login that it has, so there is no API key to enter.
+
+1. Start `claude` once in a terminal and sign in.
+2. In agent-tui, type `/settings` and choose **Claude Code**.
+3. Choose a model with `/model`, or keep `default`.
+
+Claude Code then uses its own tools, but asks you here. The [modes](/permissions) work as with other models: in plan mode it makes a plan and asks before it carries it out. Some commands that only look at things run without a question, as Claude Code decides that by itself.
+
+A conversation goes on where it was after `/resume` or `--continue`. When you change to another provider, or back, the next one is told what was said so far.
+
+## In the sandbox
+
+On Linux it runs in the [sandbox](/sandbox) as a whole, with these differences:
+
+- It also reaches the domains of Anthropic and Claude.
+- It has a home directory of its own, with a copy of its login. When the login is renewed on one side, the other gets it too.
+- It gets `ANTHROPIC_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN`, if they are set.
+
+The commands that Claude Code runs are in the same sandbox, so they can read that login. Those of other models cannot.
+
+## What is different
+
+- Your settings, hooks, plugins and MCP servers of Claude Code are not used, and neither are the MCP servers of agent-tui.
+- `/compact` does nothing, as Claude Code makes room by itself.
+- `/think` has no effect.
+- On macOS there is no sandbox yet, so it needs `--no-sandbox`.

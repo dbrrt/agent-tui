@@ -11,6 +11,8 @@ A coding agent in your terminal, in the spirit of Claude Code. The model runs on
 <img src="assets/edit.png" alt="A diff, and the question whether to make this change"/>
 
 - **You decide.** It shows the diff before it changes a file, and asks before it runs a command, until you turn that off with `shift-tab`. [Permissions](https://dbrrt.github.io/agent-tui/permissions)
+- **Commands in a sandbox.** On Linux they only write to the project, and only reach the domains you allow. [Sandbox](https://dbrrt.github.io/agent-tui/sandbox)
+- **Claude Code inside.** Choose it in `/settings` and it does the work with the login it has, in the sandbox, while you stay in this program. [Claude Code](https://dbrrt.github.io/agent-tui/claude-code)
 - **Any of 25 providers.** Ollama, Anthropic, OpenAI, Google, xAI, Mistral, DeepSeek, OpenRouter, Groq and more, chosen in `/settings`. `/model` changes the model, even while it works. [Providers](https://dbrrt.github.io/agent-tui/providers)
 - **Thoughts on show.** `ctrl-o` shows what a thinking model thinks, as it comes in.
 - **Conversations are kept.** Go on with an earlier one at any time. [Conversations](https://dbrrt.github.io/agent-tui/conversations)
@@ -69,6 +71,8 @@ install -Dm755 zig-out/bin/agent-tui ~/.local/bin/agent-tui
 
 It is tested on Linux and also builds for macOS. Zig 0.17 cannot build it yet.
 
+On Linux, install `bubblewrap` too. It is what the sandbox is made with.
+
 ## Use
 
 Start it in your project:
@@ -82,7 +86,7 @@ agent-tui --help        # All options
 Type what you want, or `/` for the commands. `/settings` sets an API key, `/model` chooses the model, and `?` shows the keys.
 
 > [!WARNING]
-> There is no sandbox: a command that you approve can do whatever you can. With a provider other than Ollama, what the model reads is sent to that company.
+> On macOS there is no sandbox yet: a command that you approve can do whatever you can. With a provider other than Ollama, what the model reads is sent to that company.
 
 ## Development
 

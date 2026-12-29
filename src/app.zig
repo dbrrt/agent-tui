@@ -5,6 +5,7 @@ const std = @import("std");
 const zui = @import("zui");
 const anthropic = @import("anthropic.zig");
 const chat_mod = @import("chat.zig");
+const claude = @import("claude.zig");
 const clean = @import("clean.zig");
 const Clipboard = @import("clipboard.zig").Clipboard;
 const google = @import("google.zig");
@@ -13,6 +14,8 @@ const keys_mod = @import("keys.zig");
 const mcp = @import("mcp.zig");
 const client = @import("client.zig");
 const provider = @import("provider.zig");
+const sandbox_mod = @import("sandbox.zig");
+const Sandbox = sandbox_mod.Sandbox;
 const settings_mod = @import("settings.zig");
 const store = @import("store.zig");
 const tools = @import("tools.zig");
@@ -57,6 +60,9 @@ pub const Config = struct {
     environ: ?*const std.process.Environ.Map = null,
     keys: keys_mod.Keys = .{},
     clipboard: Clipboard = .{},
+    sandbox: Sandbox = .off,
+    /// The program of Claude Code.
+    claude: []const u8 = "claude",
 };
 
 /// An MCP server, running or not.
@@ -152,6 +158,8 @@ const Phase = union(enum) {
     compacting: struct { turn: *client.Turn, resume_after: bool },
     /// The call at this index.
     running: struct { job: *tools.Job, entry: usize },
+    /// Claude Code is at work.
+    agent,
     approving: struct { entry: usize, repeatable: bool, option: usize = 0, ready_ms: i64 },
 };
 
@@ -258,6 +266,21 @@ pub const App = struct {
     /// When the first thought of this reply came in.
     thinking_since_ms: ?i64 = null,
     ticks: usize = 0,
+
+    agent: ?*claude.Agent = null,
+    /// Where it runs, once it was started.
+    agent_sandbox: ?Sandbox = null,
+    /// What it waits for a yes for. The first is on the screen.
+    questions: std.ArrayList(Question) = .empty,
+    /// The last entry is what it is writing.
+    agent_writes: bool = false,
+    /// The user stopped it, which is not a failure.
+    agent_stopped: bool = false,
+    /// It has begun to answer the last message.
+    agent_answers: bool = false,
+    /// Another model was chosen while it was at work. It is not used again.
+    agent_outdated: bool = false,
+
     context_used: usize = 0,
     /// Bytes that went into the conversation since `context_used` was known.
     bytes_since: usize = 0,
@@ -265,6 +288,14 @@ pub const App = struct {
     /// A question that appears while the user types ignores the keys until
     /// they pause for this long. They were not meant as its answer.
     guard_ms: i64 = 500,
+
+    const Question = struct {
+        request: []const u8,
+        input: []const u8,
+        entry: usize,
+        /// It wants to leave plan mode and begin.
+        is_plan: bool,
+    };
 
     /// What happens once a lookup is done.
     const LookingFor = enum {
@@ -303,6 +334,7 @@ pub const App = struct {
             if (self.conversations.len > 0) try self.open(self.conversations[0].id) else try self.say(.note, "There is no earlier conversation in this directory.", .{});
         }
         for (config.problems) |problem| try self.say(.failure, "{s}", .{problem});
+        if (config.sandbox == .broken) try self.say(.failure, "{s}", .{(try config.sandbox.refusal(arena)).?});
         try self.initServers();
         const saved = self.accounts.get(self.provider).model;
         self.config.model = if (config.model.len > 0) config.model else saved;
@@ -317,6 +349,9 @@ pub const App = struct {
             self.unsaved = true;
         }
         self.stopWork();
+        self.stopAgent();
+        if (self.agent_sandbox) |sandbox| sandbox.stop();
+        self.questions.deinit(self.gpa);
         self.save();
         for (self.slots) |slot| if (slot.server) |server| server.hangUp();
         for (self.slots) |slot| if (slot.server) |server| server.destroy();
@@ -903,6 +938,7 @@ pub const App = struct {
         self.clearInput();
 
         const command = slash_commands[id].name;
+        if (is(command, "/clear")) self.stopAgent();
         if (is(command, "/help")) {
             self.help = true;
         } else if (is(command, "/clear")) {
@@ -913,7 +949,7 @@ pub const App = struct {
             self.scroll = null;
             self.selection = null;
         } else if (is(command, "/compact")) {
-            if (self.chat.hasContext()) try self.compact(false) else try self.say(.note, "There is nothing to summarize yet.", .{});
+            if (self.provider == .claude_code) try self.say(.note, "Claude Code makes room by itself.", .{}) else if (self.chat.hasContext()) try self.compact(false) else try self.say(.note, "There is nothing to summarize yet.", .{});
         } else if (is(command, "/model")) {
             if (argument.len > 0) {
                 try self.look(argument, .model);
@@ -1025,6 +1061,7 @@ pub const App = struct {
     fn open(self: *App, id: []const u8) !void {
         const loaded = store.load(self.gpa, self.io, self.folder, id) catch |err|
             return self.say(.failure, "Cannot open this conversation ({t}).", .{err});
+        self.stopAgent();
         self.chat.deinit();
         self.chat = loaded.chat;
         self.context_used = loaded.context_used;
@@ -1147,7 +1184,7 @@ pub const App = struct {
     // --- Models ---
 
     fn serverOf(self: *const App, kind: provider.Kind, key: []const u8) provider.Server {
-        return .{ .kind = kind, .base = if (kind == .ollama) self.config.base else self.config.addresses.get(kind), .key = key };
+        return .{ .kind = kind, .base = if (kind == .ollama) self.config.base else if (kind == .claude_code) self.config.claude else self.config.addresses.get(kind), .key = key };
     }
 
     /// Finds out about a model, and switches to it if it is there.
@@ -1184,6 +1221,8 @@ pub const App = struct {
         self.config.model = try arena.dupe(u8, lookup.model);
         self.traits = lookup.traits;
         if (self.looking_for != .traits) {
+            // What it has begun it still ends.
+            if (self.phase == .agent or self.questions.items.len > 0) self.agent_outdated = true else self.stopAgent();
             self.provider = kind;
             // Ollama's models come and go, so none is remembered for it.
             self.accounts.set(kind, .{ .key = try arena.dupe(u8, lookup.server.key), .model = if (kind == .ollama) "" else self.config.model });
@@ -1514,6 +1553,10 @@ pub const App = struct {
 
     /// Sends the conversation to the model.
     fn ask(self: *App) !void {
+        if (self.provider == .claude_code) return self.askAgent();
+        // It will not know what is said from now on.
+        self.stopAgent();
+        self.chat.agent = "";
         if (self.rounds >= max_rounds) {
             try self.say(.note, "Stopped after {d} replies. Send a message to go on.", .{max_rounds});
             return self.finish();
@@ -1568,6 +1611,18 @@ pub const App = struct {
             \\System: {t}
             \\
         , .{ self.config.root, @import("builtin").os.tag });
+        if (self.config.sandbox == .on) {
+            try out.appendSlice(arena,
+                \\
+                \\Commands run in a sandbox. Only the working directory can be written, the rest of the home directory is hidden, and settings in .git cannot be changed. The network only reaches these domains, over HTTP and HTTPS:
+            );
+            for (self.config.sandbox.on.options.config.domains) |domain| try out.print(arena, " {s}", .{domain});
+            try out.appendSlice(arena,
+                \\
+                \\If a command fails because of that, say so. The user can allow more in sandbox.json.
+                \\
+            );
+        }
         if (self.mode == .plan) try out.appendSlice(arena,
             \\
             \\You are in plan mode. You can look at the project but not change anything. Find out what is needed, then present a short plan and wait.
@@ -1583,8 +1638,9 @@ pub const App = struct {
         try self.finishLookup();
         try self.finishOthers();
         try self.checkServers();
+        if (self.agent != null) try self.pollAgent();
         switch (self.phase) {
-            .idle, .approving => {},
+            .idle, .approving, .agent => {},
             .replying => |turn| {
                 // Asked first, so that nothing arrives in between.
                 const done = turn.isDone();
@@ -1709,7 +1765,7 @@ pub const App = struct {
 
     fn runCall(self: *App, i: usize) !void {
         const entry = &self.chat.entries.items[i];
-        const job: *tools.Job = try .start(self.gpa, self.io, self.config.root, entry.call, self.remoteTool(entry.call.name));
+        const job: *tools.Job = try .start(self.gpa, self.io, self.config.root, self.config.sandbox, entry.call, self.remoteTool(entry.call.name));
         entry.state = .running;
         self.phase = .{ .running = .{ .job = job, .entry = i } };
     }
@@ -1759,6 +1815,7 @@ pub const App = struct {
         };
         const i = approval.entry;
         const call = self.chat.entries.items[i].call;
+        if (self.questions.items.len > 0) return self.answerAgent(answer);
         if (answer == .no) {
             self.phase = .idle;
             try self.closeCalls("The user rejected this call. Wait for what they say next.");
@@ -1794,8 +1851,9 @@ pub const App = struct {
     fn stopWork(self: *App) void {
         const phase = self.phase;
         self.phase = .idle;
+        if (phase == .agent or self.questions.items.len > 0) self.stopAgent();
         switch (phase) {
-            .idle, .approving => {},
+            .idle, .approving, .agent => {},
             .replying => |turn| turn.destroy(),
             .compacting => |work| work.turn.destroy(),
             .running => |work| work.job.destroy(),
@@ -1821,6 +1879,296 @@ pub const App = struct {
         self.submit(text) catch |err| {
             _ = self.chat.add(.failure, @errorName(err)) catch {};
         };
+    }
+
+    // --- Claude Code ---
+
+    /// Gives it the last message.
+    fn askAgent(self: *App) !void {
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const last = self.chat.last().?;
+        const message: claude.Message = if (self.chat.agent.len > 0) .{ .text = last.text.items, .images = last.images } else try self.wholeConversation(arena);
+        if (self.agent_outdated) self.stopAgent();
+        self.shareLogin();
+        if (self.agent == null) {
+            const refusal = try self.startAgent(arena);
+            if (refusal) |reason| {
+                try self.say(.failure, "{s}", .{reason});
+                return self.finish();
+            }
+        }
+        self.agent_writes = false;
+        self.agent_stopped = false;
+        self.agent_answers = false;
+        self.thinking_since_ms = null;
+        self.agent.?.say(message, self.mode == .plan) catch |err| {
+            self.stopAgent();
+            try self.say(.failure, "Claude Code does not listen ({t}). Send the message again.", .{err});
+            return self.finish();
+        };
+        self.phase = .agent;
+    }
+
+    /// Returns why it cannot run, or null.
+    fn startAgent(self: *App, scratch: Allocator) !?[]const u8 {
+        // It stays the same until the end.
+        const arena = self.arena.allocator();
+        const empty: std.process.Environ.Map = .init(arena);
+        const env = self.config.environ orelse &empty;
+        const program = try claude.locate(arena, self.io, env, self.config.claude) orelse return "Claude Code is not installed.";
+        if (self.agent_sandbox == null) self.agent_sandbox = switch (self.config.sandbox) {
+            .on => |box| blk: {
+                var options = box.options;
+                options.extra = try claude.needs(arena, program);
+                options.home_store = try claude.ownHome(arena, box.options.home_store);
+                break :blk try .start(arena, self.io, options);
+            },
+            else => |other| other,
+        };
+        if (try self.agent_sandbox.?.refusal(scratch)) |reason| return reason;
+        self.agent = claude.Agent.start(self.gpa, self.io, .{
+            .program = program,
+            .root = self.config.root,
+            .sandbox = self.agent_sandbox.?,
+            .env = env,
+            .model = self.config.model,
+            .session = self.chat.agent,
+            .plan = self.mode == .plan,
+            .instructions = if (self.config.instructions.len > 0) try std.fmt.allocPrint(scratch, "Instructions from the project, in {s}:\n\n{s}", .{ self.config.instructions_file, self.config.instructions }) else "",
+            .log = if (self.config.state.len > 0) try std.fmt.allocPrint(scratch, "{s}/logs/claude-code.log", .{self.config.state}) else "",
+        }) catch |err| return try std.fmt.allocPrint(scratch, "Claude Code does not start ({t}).", .{err});
+        return null;
+    }
+
+    fn stopAgent(self: *App) void {
+        for (self.questions.items) |question| self.freeQuestion(question);
+        self.questions.clearRetainingCapacity();
+        self.agent_outdated = false;
+        const agent = self.agent orelse return;
+        self.agent = null;
+        agent.destroy();
+        self.shareLogin();
+    }
+
+    fn freeQuestion(self: *App, question: Question) void {
+        self.gpa.free(question.request);
+        self.gpa.free(question.input);
+    }
+
+    fn shareLogin(self: *App) void {
+        if (self.config.sandbox != .on) return;
+        const options = self.config.sandbox.on.options;
+        const boxed = claude.ownHome(self.gpa, options.home_store) catch return;
+        defer self.gpa.free(boxed);
+        claude.shareLogin(self.gpa, self.io, options.env.get("HOME") orelse "", boxed) catch {};
+    }
+
+    /// The last message, with what was said before it to someone else.
+    fn wholeConversation(self: *App, arena: Allocator) !claude.Message {
+        const steps = try self.chat.steps(arena, .{ .origin = "", .calls_in_words = true });
+        const last = self.chat.last().?;
+        if (steps.len < 2) return .{ .text = last.text.items, .images = last.images };
+        var images: std.ArrayList(image_mod.Image) = .empty;
+        for (steps) |step| if (step == .user) try images.appendSlice(arena, step.user.images);
+        var out: std.ArrayList(u8) = .empty;
+        for (steps[0 .. steps.len - 1]) |step| switch (step) {
+            .user => |user| try out.print(arena, "User: {s}\n\n", .{user.text}),
+            .reply => |reply| try out.print(arena, "Assistant: {s}\n\n", .{reply.text}),
+        };
+        const text = try std.fmt.allocPrint(arena, "This is our conversation so far, which was with another model:\n\n{s}\nNow I say:\n\n{s}", .{ try clean.clipped(arena, out.items, 200 * 1024), last.text.items });
+        return .{ .text = text, .images = images.items };
+    }
+
+    fn pollAgent(self: *App) !void {
+        var batch = self.agent.?.take();
+        defer batch.deinit();
+        for (batch.events.items) |event| {
+            // One of them may have ended it.
+            if (self.agent == null) return;
+            try self.hear(batch.arena.allocator(), event);
+        }
+    }
+
+    fn agentEntry(self: *App, id: []const u8) ?usize {
+        var i = self.chat.entries.items.len;
+        while (i > self.chat.start) {
+            i -= 1;
+            const entry = self.chat.entries.items[i];
+            if (entry.kind == .tool and std.mem.eql(u8, entry.call.id, id)) return i;
+        }
+        return null;
+    }
+
+    fn endWriting(self: *App) void {
+        if (self.agent_writes) self.endThinking(self.chat.last().?);
+        self.agent_writes = false;
+        self.thinking_since_ms = null;
+    }
+
+    fn hear(self: *App, arena: Allocator, event: claude.Event) !void {
+        switch (event) {
+            .session => |id| {
+                self.chat.agent = try self.chat.arena.allocator().dupe(u8, id);
+                self.unsaved = true;
+            },
+            .message => {
+                self.endWriting();
+                self.agent_answers = true;
+            },
+            .piece => |piece| {
+                if (!self.agent_writes) _ = try self.chat.add(.assistant, "");
+                self.agent_writes = true;
+                const entry = self.chat.last().?;
+                const own = self.chat.arena.allocator();
+                try entry.thinking.appendSlice(own, piece.thought);
+                try entry.text.appendSlice(own, piece.said);
+                if (piece.thought.len > 0 and self.thinking_since_ms == null) self.thinking_since_ms = self.now();
+                if (piece.said.len > 0) self.endThinking(entry);
+            },
+            .call => |call| _ = try self.addAgentCall(arena, call),
+            .result => |result| if (self.agentEntry(result.id)) |i| {
+                const entry = &self.chat.entries.items[i];
+                if (entry.isOpen()) try self.finishCall(entry, if (result.ok) .ok else .failed, result.text);
+            },
+            .question => |question| {
+                const is_plan = std.mem.eql(u8, question.call.name, "ExitPlanMode");
+                const i = self.agentEntry(question.call.id) orelse try self.addAgentCall(arena, question.call);
+                {
+                    const request = try self.gpa.dupe(u8, question.request);
+                    errdefer self.gpa.free(request);
+                    const input = try self.gpa.dupe(u8, question.input);
+                    errdefer self.gpa.free(input);
+                    try self.questions.append(self.gpa, .{ .request = request, .input = input, .entry = i, .is_plan = is_plan });
+                }
+                if (self.questions.items.len == 1) try self.nextQuestion();
+            },
+            .withdrawn => |request| for (self.questions.items, 0..) |question, i| if (std.mem.eql(u8, question.request, request)) {
+                self.freeQuestion(self.questions.orderedRemove(i));
+                if (i == 0) try self.nextQuestion();
+                break;
+            },
+            .done => |done| {
+                self.endWriting();
+                for (self.questions.items) |question| self.freeQuestion(question);
+                self.questions.clearRetainingCapacity();
+                try self.closeCalls("Interrupted. It may have been done in part.");
+                if (done.used > 0) self.context_used = done.used;
+                if (done.context > 0 and !self.agent_outdated) self.traits.context = done.context;
+                self.bytes_since = 0;
+                self.unsaved = true;
+                self.shareLogin();
+                // It may not know this conversation any more.
+                if (done.failure != null and !self.agent_answers) self.chat.agent = "";
+                if (done.failure) |reason| if (!self.agent_stopped) try self.say(.failure, "Claude Code: {s}", .{reason});
+                if (self.agent_stopped) {
+                    self.phase = .idle;
+                    return self.returnQueued();
+                }
+                self.finish();
+            },
+            .closed => {
+                const was_busy = self.phase == .agent or self.questions.items.len > 0;
+                self.endWriting();
+                const log = self.agent.?.log;
+                const said = if (log.len > 0) Io.Dir.cwd().readFileAlloc(self.io, log, arena, .limited(64 * 1024)) catch "" else "";
+                const reason = std.mem.trim(u8, try clean.plain(arena, said), " \n");
+                self.stopAgent();
+                if (!was_busy) return;
+                // It may not know this conversation any more.
+                self.chat.agent = "";
+                try self.closeCalls("Interrupted. It may have been done in part.");
+                try self.say(.failure, "Claude Code has stopped. {s}", .{if (reason.len > 0) try clean.clipped(arena, reason, 2000) else "Send a message to start it again."});
+                self.finish();
+            },
+        }
+    }
+
+    fn addAgentCall(self: *App, arena: Allocator, call: claude.Event.Call) !usize {
+        self.endWriting();
+        try self.chat.addCall(.{ .id = call.id, .name = call.name, .args = call.args });
+        const entry = self.chat.last().?;
+        const tool = entry.call.tool();
+        const own = self.chat.arena.allocator();
+        if (tool == .write_file or tool == .edit_file) switch (try tools.preview(arena, self.io, self.config.root, entry.call)) {
+            .diff => |diff| entry.diff = try own.dupe(u8, diff),
+            .failed => {},
+        };
+        if (std.mem.eql(u8, call.name, "ExitPlanMode")) {
+            const value = std.json.parseFromSliceLeaky(std.json.Value, arena, call.args, .{}) catch .null;
+            entry.subject = try own.dupe(u8, try clean.plain(arena, client.string(value, "plan")));
+        } else if (tool != null and tool != .bash) {
+            // It always gives whole paths.
+            const prefix = try std.fmt.allocPrint(arena, "{s}/", .{self.config.root});
+            if (std.mem.startsWith(u8, entry.subject, prefix)) entry.subject = entry.subject[prefix.len..];
+        }
+        entry.state = .running;
+        return self.chat.entries.items.len - 1;
+    }
+
+    /// Answers what needs no asking, and puts the next one on the screen.
+    fn nextQuestion(self: *App) !void {
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        while (self.questions.items.len > 0) {
+            const question = self.questions.items[0];
+            const entry = &self.chat.entries.items[question.entry];
+            const tool = entry.call.tool();
+            const changes = tool == .write_file or tool == .edit_file;
+            if (self.mode == .plan and !question.is_plan and (changes or tool == .bash)) {
+                try self.agent.?.deny(question.request, "Not possible in plan mode. Present your plan instead.", false);
+            } else {
+                // Its tools that are not known here can do anything.
+                const access: tools.Access = if (tool == null) .outside else tools.access(arena, self.io, self.config.root, entry.call);
+                const allowed = self.mode == .auto or (access == .edit and self.mode == .accept_edits) or
+                    (!question.is_plan and access != .edit and self.allowed.contains(try callKey(arena, entry.call)));
+                if (!allowed) {
+                    entry.state = .waiting;
+                    self.phase = .{ .approving = .{ .entry = question.entry, .repeatable = !question.is_plan and (access == .edit or !changes), .ready_ms = self.now() + self.guard_ms } };
+                    self.scroll = null;
+                    return;
+                }
+                try self.agent.?.allow(question.request, question.input);
+                if (question.is_plan) self.agent.?.plans = false;
+            }
+            entry.state = .running;
+            self.freeQuestion(self.questions.orderedRemove(0));
+        }
+        self.phase = .agent;
+    }
+
+    fn answerAgent(self: *App, answer: Answer) !void {
+        const agent = self.agent.?;
+        const question = self.questions.items[0];
+        const entry = &self.chat.entries.items[question.entry];
+        if (answer == .no) {
+            self.agent_stopped = true;
+            for (self.questions.items) |each| {
+                try agent.deny(each.request, "The user rejected this call. Wait for what they say next.", true);
+                try self.finishCall(&self.chat.entries.items[each.entry], .rejected, "The user rejected this call.");
+                self.freeQuestion(each);
+            }
+            self.questions.clearRetainingCapacity();
+            self.phase = .agent;
+            return;
+        }
+        if (question.is_plan and self.mode == .plan) {
+            // It leaves plan mode by itself.
+            self.mode = .ask;
+        }
+        if (question.is_plan) agent.plans = false;
+        if (answer == .auto) self.mode = .auto;
+        if (answer == .always) {
+            if (entry.call.tool() == .write_file or entry.call.tool() == .edit_file) {
+                self.mode = .accept_edits;
+            } else try self.allowed.put(self.gpa, try callKey(self.arena.allocator(), entry.call), {});
+        }
+        try agent.allow(question.request, question.input);
+        entry.state = .running;
+        self.freeQuestion(self.questions.orderedRemove(0));
+        try self.nextQuestion();
     }
 
     // --- Drawing ---
@@ -1985,6 +2333,7 @@ pub const App = struct {
         }) catch unreachable else switch (self.phase) {
             .compacting => "Summarizing…",
             .running => "Running…",
+            .agent => if (self.agent_writes and self.chat.last().?.text.items.len > 0) "Writing…" else "Working…",
             .replying => if (pieces == 0) "Waiting for the model…" else if (self.chat.last().?.text.items.len > 0) "Writing…" else "Thinking…",
             else => "",
         };
@@ -2009,12 +2358,14 @@ pub const App = struct {
         const inner = block.innerArea(area);
         if (inner.isEmpty()) return;
 
-        const x = buf.setString(inner.x, inner.y, if (changes)
+        const x = buf.setString(inner.x, inner.y, if (self.questions.items.len > 0 and self.questions.items[0].is_plan)
+            "Carry out this plan?"
+        else if (changes)
             "Make this change?"
         else if (tool == .bash)
-            "Run this command?"
+            (if (self.config.sandbox == .off) "Run this command, without a sandbox?" else "Run this command?")
         else if (tool == null)
-            "Call this tool of an MCP server?"
+            (if (self.questions.items.len > 0) "Use this tool of Claude Code?" else "Call this tool of an MCP server?")
         else
             "Look at this, outside of the project?", inner.width, Style.default.withBold());
         // It must not be possible to miss the start of a long command.
@@ -2147,6 +2498,8 @@ pub const App = struct {
                         .{ "connecting…", self.theme.accent }
                     else if (self.provider == kind)
                         .{ "✓ in use", self.theme.success }
+                    else if (kind == .claude_code)
+                        .{ "with its own login", self.theme.muted }
                     else if (!kind.needsKey())
                         .{ self.config.base, self.theme.muted }
                     else if (has_key) .{ "has an API key", self.theme.muted } else .{ "needs an API key", self.theme.muted };

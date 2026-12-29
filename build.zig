@@ -28,4 +28,15 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_module = exe.root_module });
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+
+    // The sandbox starts this program again, so it is tested from outside.
+    const paths = b.addOptions();
+    paths.addOptionPath("program", exe.getEmittedBin());
+    const sandbox_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/sandbox_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "paths", .module = paths.createModule() }},
+    }) });
+    test_step.dependOn(&b.addRunArtifact(sandbox_tests).step);
 }

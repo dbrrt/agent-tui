@@ -101,6 +101,9 @@ pub const Chat = struct {
     start: usize = 0,
     /// Stands for the entries before `start`.
     summary: []const u8 = "",
+    /// The name under which Claude Code knows all of this conversation, or
+    /// empty if it does not.
+    agent: []const u8 = "",
 
     pub fn init(gpa: Allocator) Chat {
         return .{ .arena = .init(gpa) };
