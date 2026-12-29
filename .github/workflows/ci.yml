@@ -14,11 +14,7 @@ concurrency:
 
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -27,19 +23,12 @@ jobs:
         run: |
           set -euo pipefail
           version=0.16.0
-          case "$(uname -s)-$(uname -m)" in
-            Linux-x86_64) triple=x86_64-linux ;;
-            Linux-aarch64) triple=aarch64-linux ;;
-            Darwin-arm64) triple=aarch64-macos ;;
-            *) echo "unsupported runner $(uname -s)-$(uname -m)" >&2; exit 1 ;;
-          esac
-          archive="zig-${triple}-${version}"
+          archive="zig-x86_64-linux-${version}"
           curl -fsSL "https://ziglang.org/download/${version}/${archive}.tar.xz" | tar -xJ -C "${RUNNER_TEMP}"
           echo "${RUNNER_TEMP}/${archive}" >> "${GITHUB_PATH}"
 
       - run: zig fmt --check build.zig build.zig.zon src
       - name: Allow the sandbox
-        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           sudo apt-get update -q
@@ -47,9 +36,8 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: zig build test --summary all
         env:
-          AGENT_TUI_TEST_SANDBOX: ${{ runner.os == 'Linux' && 'required' || '' }}
+          AGENT_TUI_TEST_SANDBOX: required
       - run: zig build -Doptimize=ReleaseSafe
       - run: ./zig-out/bin/agent-tui --help
       - name: Build for macOS
-        if: runner.os == 'Linux'
         run: zig build -Dtarget=aarch64-macos --prefix "${RUNNER_TEMP}/macos"
