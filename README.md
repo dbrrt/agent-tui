@@ -116,11 +116,10 @@ just fmt     # Format the sources
 
 The documentation is in `docs/`, built with [OpenMint](https://github.com/dbrrt/openmint) and published to GitHub Pages from `main`. `omint dev docs` shows it locally.
 
-To release, set the version in `build.zig.zon`, `src/main.zig` and `src/mcp.zig`, merge that to `main`, and push a tag for it:
+To release, run the Release workflow on `main` (choosing `patch`, `minor`, `major`, or an exact version):
 
 ```shell
-git tag v0.1.0
-git push origin v0.1.0
+gh workflow run release.yml -f bump=minor
 ```
 
-GitHub Actions then runs the tests and publishes a release with binaries for Linux and macOS.
+GitHub Actions bumps the version in `build.zig.zon` and `docs/index.mdx`, runs the tests, tags `main`, and publishes a release with binaries for Linux and macOS. You can also bump locally with `scripts/bump-version.sh` and push a `vX.Y.Z` tag.

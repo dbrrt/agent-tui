@@ -34,7 +34,7 @@ const usage =
     \\
 ;
 
-const version = "0.2.0";
+const version = @import("build_options").version;
 
 fn fail(comptime fmt: []const u8, args: anytype) noreturn {
     std.debug.print("agent-tui: " ++ fmt ++ "\n", args);

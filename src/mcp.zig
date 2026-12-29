@@ -2,6 +2,7 @@
 //! exchanges lines of JSON over its input and output.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const clean = @import("clean.zig");
 const store = @import("store.zig");
 const tools = @import("tools.zig");
@@ -319,7 +320,7 @@ pub const Server = struct {
         const hello = try std.json.Stringify.valueAlloc(arena, .{
             .protocolVersion = protocol_version,
             .capabilities = struct {}{},
-            .clientInfo = .{ .name = "agent-tui", .version = "0.2.0" },
+            .clientInfo = .{ .name = "agent-tui", .version = build_options.version },
         }, .{});
         _ = try server.ask(arena, "initialize", hello, start_seconds);
         try server.send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
