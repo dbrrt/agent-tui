@@ -43,7 +43,7 @@ Drag with the mouse to mark text in the conversation or in the input, then right
 
 Copying goes through the terminal, which also works over SSH, and through the desktop with `wl-copy`, `xclip`, `xsel` or `pbcopy`. `ctrl-v` needs the matching `wl-paste`, `xclip`, `xsel` or `pbpaste`. Without them it pastes what you last copied in agent-tui, and the paste key of the terminal still works.
 
-Drop an image on the terminal, or paste its path, to send it with your message. A marker such as `[screenshot.png]` stands for it in the input, and without the marker it is not sent. PNG, JPEG, GIF and WebP work, up to 3.75 MB each, with models that can see images. An image on the clipboard cannot be pasted, and over SSH the file has to be on the machine that runs agent-tui.
+Drop an image on the terminal, or paste its path, to send it with your message. A marker such as `[screenshot.png]` stands for it in the input, and without the marker it is not sent. PNG, JPEG, GIF and WebP work, up to 3.75 MB each, with models that can see images. In Zestty the marker is `[Image 1]`, and an image on the clipboard can be pasted with the paste key of the terminal. Elsewhere an image on the clipboard cannot be pasted. Over SSH the file has to be on the machine that runs agent-tui.
 
 With `shift` held down, most terminals mark text themselves, and show their own menu on a right click.
 

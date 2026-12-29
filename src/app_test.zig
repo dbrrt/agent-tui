@@ -1533,6 +1533,27 @@ test "a dropped image goes out with the message" {
     try expectContains(s.lastRequest(), with_first);
 }
 
+test "an image dropped in Zestty goes out with the message" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show_vision, answer("A cat.") });
+    defer s.deinit();
+    const a = s.arena.allocator();
+    var env: std.process.Environ.Map = .init(a);
+    try env.put("ZESTTY_IMAGES", s.app.config.root);
+    s.app.config.environ = &env;
+    // It keeps a link to the file that was dropped.
+    try s.tmp.dir.writeFile(testing.io, .{ .sub_path = "my cat.png", .data = "\x89PNG\r\n\x1a\n1" });
+    try s.tmp.dir.symLink(testing.io, "my cat.png", "13.png", .{});
+
+    try s.h.send("\x1b[200~[Image 14] \x1b[201~");
+    try s.h.expectVisible("The image cannot be read");
+    s.app.input.clear();
+    try s.h.send("\x1b[200~[Image 13] /tmp/notes.md \x1b[201~");
+    try testing.expectEqualStrings("[Image 13] /tmp/notes.md ", s.app.input.text());
+    try s.say("what is it?");
+    try expectContains(s.lastRequest(), "\"content\":\"[Image 13] /tmp/notes.md what is it?\",\"images\":[\"iVBORw0KGgox\"]");
+}
+
 test "Claude Code gets images, and those from before too" {
     var s: Setup = undefined;
     try s.initWith(&.{}, with_claude);

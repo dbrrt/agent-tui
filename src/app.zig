@@ -818,34 +818,74 @@ pub const App = struct {
     /// with files that are dropped. Returns the markers to insert for them, or
     /// null if the text stays as it is.
     fn attach(self: *App, scratch: Allocator, text: []const u8) !?[]const u8 {
+        const tokens = try image_mod.tokens(scratch, text);
+        if (tokens.len > 0) return self.attachTokens(scratch, text, tokens);
         const paths = try image_mod.paths(scratch, text);
         if (paths.len == 0) return null;
         const found = try scratch.alloc(image_mod.Image, paths.len);
         for (found, paths) |*image, path| image.* = image_mod.read(scratch, self.io, path) catch |err| {
-            self.inform(switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.ImageTooLarge => "Images can have at most 3.75 MB, so this is only the path",
-                error.NotAnImage => "This is no PNG, JPEG, GIF or WebP, so this is only the path",
-                else => "The image cannot be read, so this is only the path",
-            });
+            try self.explainImage(err);
             return null;
         };
         var out: std.ArrayList(u8) = .empty;
-        for (found, paths) |*image, path| {
+        for (found, paths) |image, path| {
             const name = try scratch.dupe(u8, std.fs.path.basename(path));
             for (name) |*byte| if (std.ascii.isControl(byte.*)) {
                 byte.* = ' ';
             };
-            image.marker = try std.fmt.allocPrint(scratch, "[{s}]", .{name});
-            var n: usize = 2;
-            const known = while (self.imageOf(image.marker)) |other| : (n += 1) {
-                if (std.mem.eql(u8, other.data, image.data)) break true;
-                image.marker = try std.fmt.allocPrint(scratch, "[{s} {d}]", .{ name, n });
-            } else false;
-            if (!known) try self.images.append(self.gpa, try image.dupe(self.arena.allocator()));
-            try out.print(scratch, "{s} ", .{image.marker});
+            try out.print(scratch, "{s} ", .{try self.keepImage(scratch, image, name)});
         }
         return out.items;
+    }
+
+    /// The same for the tokens of Zestty. What is between them stays.
+    fn attachTokens(self: *App, scratch: Allocator, text: []const u8, tokens: []const image_mod.Token) !?[]const u8 {
+        const env = self.config.environ orelse return null;
+        const dir = env.get(image_mod.token_dir) orelse return null;
+        const found = try scratch.alloc(image_mod.Image, tokens.len);
+        for (found, tokens) |*image, token| {
+            const path = image_mod.behindToken(scratch, self.io, dir, token.number) catch |err| {
+                try self.explainImage(err);
+                return null;
+            };
+            image.* = image_mod.read(scratch, self.io, path) catch |err| {
+                try self.explainImage(err);
+                return null;
+            };
+        }
+        var out: std.ArrayList(u8) = .empty;
+        var rest: usize = 0;
+        for (found, tokens) |image, token| {
+            try out.appendSlice(scratch, text[rest..token.start]);
+            // Without the brackets, which the marker has too.
+            try out.appendSlice(scratch, try self.keepImage(scratch, image, text[token.start + 1 .. token.end - 1]));
+            rest = token.end;
+        }
+        try out.appendSlice(scratch, text[rest..]);
+        return out.items;
+    }
+
+    /// Says why an image is not attached.
+    fn explainImage(self: *App, err: anyerror) !void {
+        self.inform(switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ImageTooLarge => "Images can have at most 3.75 MB, so this is only text",
+            error.NotAnImage => "This is no PNG, JPEG, GIF or WebP, so this is only text",
+            else => "The image cannot be read, so this is only text",
+        });
+    }
+
+    /// Keeps an image to be sent, and returns its marker.
+    fn keepImage(self: *App, scratch: Allocator, read: image_mod.Image, name: []const u8) ![]const u8 {
+        var image = read;
+        image.marker = try std.fmt.allocPrint(scratch, "[{s}]", .{name});
+        var n: usize = 2;
+        const known = while (self.imageOf(image.marker)) |other| : (n += 1) {
+            if (std.mem.eql(u8, other.data, image.data)) break true;
+            image.marker = try std.fmt.allocPrint(scratch, "[{s} {d}]", .{ name, n });
+        } else false;
+        if (!known) try self.images.append(self.gpa, try image.dupe(self.arena.allocator()));
+        return image.marker;
     }
 
     fn imageOf(self: *const App, marker: []const u8) ?image_mod.Image {

@@ -1,5 +1,5 @@
 //! Images that go to the model with a message. A terminal pastes the path of
-//! a file that is dropped on it.
+//! a file that is dropped on it, or in the case of Zestty a token for it.
 
 const std = @import("std");
 const Io = std.Io;
@@ -84,6 +84,53 @@ pub fn paths(arena: Allocator, pasted: []const u8) ![]const []const u8 {
     return out.items;
 }
 
+/// Where Zestty says that it keeps the images behind its tokens.
+pub const token_dir = "ZESTTY_IMAGES";
+
+/// `[Image 3]`, which Zestty pastes in place of the path of an image.
+pub const Token = struct {
+    /// Where it is in the text.
+    start: usize,
+    end: usize,
+    number: []const u8,
+};
+
+/// The tokens in a pasted text, if it has nothing else but paths of other
+/// files. Otherwise there are none.
+pub fn tokens(arena: Allocator, pasted: []const u8) ![]const Token {
+    const opening = "[Image ";
+    var out: std.ArrayList(Token) = .empty;
+    var rest: usize = 0;
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, pasted, from, opening)) |start| {
+        const first = start + opening.len;
+        const last = std.mem.indexOfNonePos(u8, pasted, first, "0123456789") orelse break;
+        from = first;
+        if (last == first or pasted[last] != ']') continue;
+        if (!isPathOrBlank(pasted[rest..start])) return &.{};
+        try out.append(arena, .{ .start = start, .end = last + 1, .number = pasted[first..last] });
+        rest = last + 1;
+        from = rest;
+    }
+    return if (isPathOrBlank(pasted[rest..])) out.items else &.{};
+}
+
+fn isPathOrBlank(text: []const u8) bool {
+    const trimmed = std.mem.trim(u8, text, " \t\n");
+    return trimmed.len == 0 or std.fs.path.isAbsolute(trimmed);
+}
+
+/// The path of the image behind a token. Its extension is not known.
+pub fn behindToken(arena: Allocator, io: Io, dir_path: []const u8, number: []const u8) ![]const u8 {
+    var dir = try Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    var files = dir.iterate();
+    while (try files.next(io)) |file| {
+        if (std.mem.eql(u8, std.fs.path.stem(file.name), number)) return std.fs.path.join(arena, &.{ dir_path, file.name });
+    }
+    return error.FileNotFound;
+}
+
 fn isBlank(byte: u8) bool {
     return byte == ' ' or byte == '\t' or byte == '\n';
 }
@@ -126,6 +173,27 @@ test "paths as terminals paste them" {
         errdefer std.debug.print("for: {s}\n", .{case[0]});
         try testing.expectEqual(case[1].len, found.len);
         for (case[1], found) |expected, path| try testing.expectEqualStrings(expected, path);
+    }
+}
+
+test "tokens as Zestty pastes them" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ "[Image 1] ", &.{"1"} },
+        .{ "[Image 1] /tmp/My\\ notes.md [Image 12] ", &.{ "1", "12" } },
+        .{ "see [Image 1]", &.{} },
+        .{ "[Image 1] is wrong", &.{} },
+        .{ "[Image ]", &.{} },
+        .{ "[Image 1", &.{} },
+        .{ "[Image ../1]", &.{} },
+        .{ "/tmp/a.png", &.{} },
+    }) |case| {
+        const found = try tokens(a, case[0]);
+        errdefer std.debug.print("for: {s}\n", .{case[0]});
+        try testing.expectEqual(case[1].len, found.len);
+        for (case[1], found) |expected, token| try testing.expectEqualStrings(expected, token.number);
     }
 }
 
