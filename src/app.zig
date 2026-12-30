@@ -164,7 +164,7 @@ const Phase = union(enum) {
 };
 
 /// Replies to one question before it stops by itself.
-const max_rounds = 60;
+const max_rounds = 1500;
 const max_input_rows = 10;
 /// Hosted models take far more, but each reply costs as much as was read.
 const max_hosted_context = 200_000;
