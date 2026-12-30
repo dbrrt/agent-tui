@@ -234,8 +234,6 @@ pub const App = struct {
 
     /// Calls that need no more asking, as `callKey` has them.
     allowed: std.StringHashMapUnmanaged(void) = .empty,
-    /// Written while the model was busy.
-    queued: std.ArrayList(u8) = .empty,
     sent: std.ArrayList([]const u8) = .empty,
     /// Every image so far. One goes out with each message that has its marker.
     images: std.ArrayList(image_mod.Image) = .empty,
@@ -358,7 +356,6 @@ pub const App = struct {
         if (self.lookup) |lookup| lookup.destroy();
         self.stopOthers();
         self.allowed.deinit(self.gpa);
-        self.queued.deinit(self.gpa);
         self.sent.deinit(self.gpa);
         self.images.deinit(self.gpa);
         self.copied.deinit(self.gpa);
@@ -1566,10 +1563,6 @@ pub const App = struct {
     // --- The loop ---
 
     fn submit(self: *App, text: []const u8) !void {
-        if (self.isBusy()) {
-            if (self.queued.items.len > 0) try self.queued.append(self.gpa, '\n');
-            return self.queued.appendSlice(self.gpa, text);
-        }
         var images: std.ArrayList(image_mod.Image) = .empty;
         // They live as long as the app, and so longer than the conversation.
         for (self.images.items) |image| if (std.mem.indexOf(u8, text, image.marker) != null) try images.append(self.arena.allocator(), image);
@@ -1577,6 +1570,7 @@ pub const App = struct {
             if (self.input.text().len == 0) try self.input.setText(text);
             return self.say(.failure, "{s} cannot see images. Choose another model with /model, or take the image out of the message.", .{self.config.model});
         }
+        if (self.isBusy()) try self.cutShort();
         (try self.chat.add(.user, text)).images = images.items;
         self.unsaved = true;
         self.bytes_since += text.len + images.items.len * image_mod.context_bytes;
@@ -1859,8 +1853,6 @@ pub const App = struct {
         if (answer == .no) {
             self.phase = .idle;
             try self.closeCalls("The user rejected this call. Wait for what they say next.");
-            // What was written before the question may not fit any more.
-            try self.returnQueued();
             return;
         }
         if (answer == .auto) self.mode = .auto;
@@ -1877,15 +1869,26 @@ pub const App = struct {
         for (self.chat.entries.items) |*entry| if (entry.isOpen()) try self.finishCall(entry, .rejected, result);
     }
 
-    fn interrupt(self: *App) !void {
+    /// Stops what is in progress and keeps what was written so far.
+    fn cutShort(self: *App) !void {
         self.unsaved = true;
-        const was_reply = self.phase == .replying;
-        if (was_reply) try self.receive(self.phase.replying);
+        switch (self.phase) {
+            .replying => |turn| {
+                try self.receive(turn);
+                const reply = self.chat.last().?;
+                self.endThinking(reply);
+                self.bytes_since += reply.text.items.len;
+            },
+            .agent => self.endWriting(),
+            else => {},
+        }
         self.stopWork();
         try self.closeCalls("Interrupted by the user. It may have been done in part.");
-        if (was_reply) self.endThinking(self.chat.last().?);
+    }
+
+    fn interrupt(self: *App) !void {
+        try self.cutShort();
         try self.say(.note, "Interrupted. What should it do instead?", .{});
-        try self.returnQueued();
     }
 
     fn stopWork(self: *App) void {
@@ -1900,25 +1903,8 @@ pub const App = struct {
         }
     }
 
-    /// Puts what waited to be sent back into the input.
-    fn returnQueued(self: *App) !void {
-        if (self.queued.items.len == 0) return;
-        if (self.input.text().len > 0) try self.queued.append(self.gpa, '\n');
-        try self.queued.appendSlice(self.gpa, self.input.text());
-        try self.input.setText(self.queued.items);
-        self.queued.clearRetainingCapacity();
-        self.inputChanged();
-    }
-
     fn finish(self: *App) void {
         self.phase = .idle;
-        if (self.queued.items.len == 0) return;
-        const text = self.arena.allocator().dupe(u8, self.queued.items) catch return;
-        self.queued.clearRetainingCapacity();
-        // An error is for the user to see, and has been written down.
-        self.submit(text) catch |err| {
-            _ = self.chat.add(.failure, @errorName(err)) catch {};
-        };
     }
 
     // --- Claude Code ---
@@ -2102,10 +2088,6 @@ pub const App = struct {
                 // It may not know this conversation any more.
                 if (done.failure != null and !self.agent_answers) self.chat.agent = "";
                 if (done.failure) |reason| if (!self.agent_stopped) try self.say(.failure, "Claude Code: {s}", .{reason});
-                if (self.agent_stopped) {
-                    self.phase = .idle;
-                    return self.returnQueued();
-                }
                 self.finish();
             },
             .closed => {
@@ -2228,22 +2210,16 @@ pub const App = struct {
         const box_rows = if (panel_rows > 0) @min(panel_rows, area.height - 2) else input_rows + 2;
         const footer_rows = @min(self.footerRows(), area.height -| box_rows -| 3);
         const status_rows: u16 = if (self.phase == .idle or self.phase == .approving) 0 else 2;
-        const queued_rows: u16 = @intFromBool(self.queued.items.len > 0);
-        const slots = zui.areas(5, area, .vertical, .{ .fill, .{ .length = queued_rows }, .{ .length = status_rows }, .{ .length = box_rows }, .{ .length = footer_rows } }, .{});
+        const slots = zui.areas(4, area, .vertical, .{ .fill, .{ .length = status_rows }, .{ .length = box_rows }, .{ .length = footer_rows } }, .{});
 
         self.drawTranscript(slots[0], buf);
-        if (queued_rows > 0) {
-            const x = buf.setString(slots[1].x, slots[1].y, "Next: ", slots[1].width, self.theme.muted);
-            const line_end = std.mem.indexOfScalar(u8, self.queued.items, '\n') orelse self.queued.items.len;
-            _ = buf.setString(x, slots[1].y, self.queued.items[0..line_end], slots[1].right() -| x, self.theme.muted);
-        }
-        if (status_rows > 0) self.drawStatus(slots[2], buf);
+        if (status_rows > 0) self.drawStatus(slots[1], buf);
         if (self.phase == .approving) {
-            self.drawApproval(slots[3], buf);
+            self.drawApproval(slots[2], buf);
         } else if (self.entering) |kind| {
-            self.drawEntering(kind, slots[3], frame);
+            self.drawEntering(kind, slots[2], frame);
         } else if (self.picker) |picker| {
-            self.drawPicker(picker, slots[3], buf);
+            self.drawPicker(picker, slots[2], buf);
         } else {
             const block: zui.Block = .{ .borders = .rounded, .style = switch (self.mode) {
                 .ask => self.theme.border,
@@ -2251,15 +2227,15 @@ pub const App = struct {
                 .plan => self.theme.accent,
                 .auto => self.theme.danger,
             }, .padding = .symmetric(1, 0) };
-            block.render(slots[3], buf);
-            const inner = block.innerArea(slots[3]);
+            block.render(slots[2], buf);
+            const inner = block.innerArea(slots[2]);
             _ = buf.setString(inner.x, inner.y, ">", 1, self.theme.accent);
             self.input_area = .init(inner.x + 2, inner.y, inner.width -| 2, inner.height);
             self.input.fit(self.input_area);
             self.input.render(self.input_area, buf);
             frame.setCursor(self.input.cursorPosition(self.input_area));
         }
-        self.drawFooter(slots[4], buf);
+        self.drawFooter(slots[3], buf);
     }
 
     /// Rows that the whole text takes, up to `max`. `input` is a copy.
@@ -2646,7 +2622,7 @@ pub const App = struct {
         const Line = struct { ?keys_mod.Action, []const u8, []const u8 };
         var lines: std.ArrayList([]const u8) = .empty;
         for ([_]Line{
-            .{ null, "enter", "send, also while the model works" },
+            .{ null, "enter", "send, or stop the model and send" },
             .{ .newline, "", "new line, as does \\ before enter" },
             .{ null, "esc", "stop the model" },
             .{ .mode, "", "ask, accept edits, plan only, or auto, which asks for nothing" },

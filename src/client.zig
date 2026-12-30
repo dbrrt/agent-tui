@@ -562,7 +562,7 @@ pub const FakeServer = struct {
         var writer = stream.writer(io, &.{});
         try writer.interface.print("HTTP/1.1 {s}\r\nconnection: close\r\n\r\n{s}", .{ reply.status, reply.body });
         try writer.interface.flush();
-        if (reply.hang) try io.sleep(.fromSeconds(60), .awake);
+        if (reply.hang) _ = reader.interface.takeByte() catch {};
     }
 };
 

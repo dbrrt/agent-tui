@@ -278,20 +278,14 @@ test "plan mode does not change anything" {
     try testing.expect(std.mem.indexOf(u8, s.lastRequest(), "\"name\":\"write_file\",\"description\"") == null);
 }
 
-test "escape stops a reply, and what was queued comes back" {
+test "escape stops a reply" {
     var s: Setup = undefined;
     try s.init(&.{ tags, show, .{ .body = "{\"message\":{\"content\":\"Well\"},\"done\":false}\n", .hang = true } });
     defer s.deinit();
     try s.h.send("go\r");
-    for (0..1000) |_| {
-        _ = s.h.tick();
-        if (s.app.chat.last().?.text.items.len > 0) break;
-        try testing.io.sleep(.fromMilliseconds(5), .awake);
-    }
-    try s.h.expectVisible("● Well");
+    try s.waitVisible("● Well");
     try s.h.expectVisible("esc to stop");
-    try s.h.send("and then\r");
-    try s.h.expectVisible("Next: and then");
+    try s.h.send("and then");
     _ = s.h.press(.escape);
     try testing.expect(!s.app.isBusy());
     try s.h.expectVisible("Interrupted.");
@@ -316,15 +310,29 @@ test "a busy provider is asked again, and escape stops the wait" {
     try s.h.expectVisible("Interrupted.");
 }
 
-test "a queued message is sent after the answer" {
+test "a message sent during the work stops it and goes out right away" {
     var s: Setup = undefined;
-    try s.init(&.{ tags, show, answer("First."), answer("Second.") });
+    const partial: FakeServer.Reply = .{ .body = "{\"message\":{\"content\":\"Well\"},\"done\":false}\n", .hang = true };
+    const wait = calls("bash", "{\"command\":\"sleep 60\"}");
+    try s.init(&.{ tags, show, partial, answer("Second."), wait, answer("Third.") });
     defer s.deinit();
-    try s.h.send("one\rtwo\r");
-    try s.settle();
-    try s.h.expectVisible("● First.");
+    try s.h.send("one\r");
+    try s.waitVisible("● Well");
+    try s.say("two");
+    try s.h.expectVisible("● Well");
     try s.h.expectVisible("> two");
     try s.h.expectVisible("● Second.");
+    try s.h.expectNotVisible("What should it do instead?");
+    try expectContains(s.lastRequest(), "\"content\":\"Well\"");
+    try expectContains(s.lastRequest(), "\"content\":\"two\"");
+
+    try s.say("run");
+    try s.h.send("1");
+    try testing.expect(s.app.phase == .running);
+    try s.say("stop that");
+    try s.h.expectVisible("● Third.");
+    try expectContains(s.lastRequest(), "Interrupted by the user. It may have been done in part.");
+    try expectContains(s.lastRequest(), "\"content\":\"stop that\"");
 }
 
 test "the model can be changed during the work" {
@@ -1420,6 +1428,10 @@ test "Claude Code is stopped, or stops" {
     try s.h.expectVisible("No conversation found");
     try s.say("once more");
     try s.h.expectVisible("● It is fine.");
+    try s.h.send("do hang\r");
+    try s.waitVisible("● Wait");
+    try s.say("instead");
+    try expectContains(try heard(&s), "\"content\":\"instead\"");
 }
 
 test "from Claude Code to another provider and back" {
