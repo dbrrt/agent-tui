@@ -1,6 +1,6 @@
 .{
     .name = .agent_tui,
-    .version = "0.3.0",
+    .version = "0.3.1",
     .fingerprint = 0x36ade8bb1daf610a,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
