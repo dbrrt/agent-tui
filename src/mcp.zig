@@ -25,6 +25,7 @@ pub const Config = struct {
     env: std.json.ArrayHashMap([]const u8) = .{},
     /// It came with the project, so its command may be anyone's.
     from_project: bool = false,
+    disabled: bool = false,
 
     /// What it runs, in full and safe to draw. For the user to decide on.
     pub fn commandLine(self: Config, arena: Allocator) ![]const u8 {
@@ -92,6 +93,7 @@ pub fn readConfig(arena: Allocator, io: Io, path: []const u8, from_project: bool
             command: ?[]const u8 = null,
             args: []const []const u8 = &.{},
             env: std.json.ArrayHashMap([]const u8) = .{},
+            disabled: bool = false,
         }) = .{},
     };
     const file = std.json.parseFromSliceLeaky(File, arena, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
@@ -111,7 +113,14 @@ pub fn readConfig(arena: Allocator, io: Io, path: []const u8, from_project: bool
             try problems.append(arena, try std.fmt.allocPrint(arena, "The MCP server {s} in {s} has no command. Only servers that run as a program are supported, not those behind a URL.", .{ name, path }));
             continue;
         }
-        try configs.append(arena, .{ .name = name, .command = command, .args = entry.value_ptr.args, .env = entry.value_ptr.env, .from_project = from_project });
+        try configs.append(arena, .{
+            .name = name,
+            .command = command,
+            .args = entry.value_ptr.args,
+            .env = entry.value_ptr.env,
+            .from_project = from_project,
+            .disabled = entry.value_ptr.disabled,
+        });
     }
 }
 
@@ -121,6 +130,49 @@ fn isNameByte(byte: u8) bool {
 
 fn trustPath(arena: Allocator, state: []const u8) ![]const u8 {
     return std.fmt.allocPrint(arena, "{s}/trusted-servers", .{state});
+}
+
+fn disabledPath(arena: Allocator, state: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}/disabled-servers", .{state});
+}
+
+fn disabledKey(arena: Allocator, root: []const u8, config: Config) ![]const u8 {
+    if (!config.from_project) return std.fmt.allocPrint(arena, "own:{s}", .{config.name});
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(root, &hash, .{});
+    return std.fmt.allocPrint(arena, "{s}:{s}", .{ &std.fmt.bytesToHex(hash, .lower), config.name });
+}
+
+/// Whether the user has disabled this server, or left it disabled in the file.
+pub fn isDisabled(arena: Allocator, io: Io, state: []const u8, root: []const u8, config: Config) bool {
+    if (state.len == 0) return config.disabled;
+    const known = Io.Dir.cwd().readFileAlloc(io, disabledPath(arena, state) catch return config.disabled, arena, .limited(1024 * 1024)) catch return config.disabled;
+    const key = disabledKey(arena, root, config) catch return config.disabled;
+    var result = config.disabled;
+    var lines = std.mem.tokenizeScalar(u8, known, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.eql(u8, line, key)) result = true;
+        if (line.len > 1 and line[0] == '!' and std.mem.eql(u8, line[1..], key)) result = false;
+    }
+    return result;
+}
+
+pub fn setDisabled(arena: Allocator, io: Io, state: []const u8, root: []const u8, config: Config, disabled: bool) !void {
+    if (state.len == 0) return;
+    const path = try disabledPath(arena, state);
+    const key = try disabledKey(arena, root, config);
+    const known = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => "",
+        else => return err,
+    };
+    var out: std.ArrayList(u8) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, known, '\n');
+    while (lines.next()) |line| {
+        const entry = if (line.len > 0 and line[0] == '!') line[1..] else line;
+        if (!std.mem.eql(u8, entry, key)) try out.print(arena, "{s}\n", .{line});
+    }
+    if (disabled != config.disabled) try out.print(arena, "{s}{s}\n", .{ if (disabled) "" else "!", key });
+    try store.writePrivate(io, path, out.items);
 }
 
 /// Whether the user has started this very server in this project before.
@@ -666,7 +718,7 @@ test "configuration and trust" {
     defer arena.deinit();
     const a = arena.allocator();
     const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "own.json", .data = "{\"mcpServers\":{\"one\":{\"command\":\"mine\"}}}" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "own.json", .data = "{\"mcpServers\":{\"one\":{\"command\":\"mine\",\"disabled\":true}}}" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "project.json", .data =
         \\{"mcpServers":{
         \\  "one": {"command":"theirs"},
@@ -682,7 +734,9 @@ test "configuration and trust" {
     try testing.expectEqual(2, configs.items.len);
     try testing.expectEqual(2, problems.items.len);
     try testing.expectEqualStrings("mine", configs.items[0].command);
+    try testing.expect(configs.items[0].disabled);
     var two = configs.items[1];
+    try testing.expect(!two.disabled);
     try testing.expectEqualStrings("my_two", two.name);
     try testing.expectEqualStrings("A='b c' npx -y 'it'\\''s'", try two.commandLine(a));
 
@@ -693,4 +747,12 @@ test "configuration and trust" {
     try testing.expect(!isTrusted(a, testing.io, dir, "/other", two));
     two.args = &.{ "-y", "else" };
     try testing.expect(!isTrusted(a, testing.io, dir, "/p", two));
+
+    try testing.expect(isDisabled(a, testing.io, dir, "/p", configs.items[0]));
+    try setDisabled(a, testing.io, dir, "/p", configs.items[0], false);
+    try testing.expect(!isDisabled(a, testing.io, dir, "/other", configs.items[0]));
+    try testing.expect(!isDisabled(a, testing.io, dir, "/p", two));
+    try setDisabled(a, testing.io, dir, "/p", two, true);
+    try testing.expect(isDisabled(a, testing.io, dir, "/p", two));
+    try testing.expect(!isDisabled(a, testing.io, dir, "/other", two));
 }

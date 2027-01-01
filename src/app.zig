@@ -63,6 +63,8 @@ pub const Config = struct {
     sandbox: Sandbox = .off,
     /// The program of Claude Code.
     claude: []const u8 = "claude",
+    /// Set the terminal tab title to the folder and an activity spinner.
+    terminal_title: bool = false,
 };
 
 /// An MCP server, running or not.
@@ -70,6 +72,7 @@ const Slot = struct {
     config: mcp.Config,
     log: []const u8,
     trusted: bool,
+    disabled: bool = false,
     server: ?*mcp.Server = null,
     /// Why it does not run any more.
     failure: []const u8 = "",
@@ -116,6 +119,58 @@ const Selection = struct {
         while (end > start and std.mem.eql(u8, buf.getCell(area.x + end - 1, y).bytes(), " ")) end -= 1;
         return .{ start, @max(start, end) };
     }
+};
+
+/// What the mouse marked outside the transcript and the input.
+const ScreenSelection = struct {
+    from: zui.Position,
+    to: ?zui.Position = null,
+    dragging: bool = true,
+    unmarks: bool = false,
+
+    fn ordered(self: ScreenSelection) ?[2]zui.Position {
+        const to = self.to orelse return null;
+        const swapped = to.y < self.from.y or (to.y == self.from.y and to.x < self.from.x);
+        return if (swapped) .{ to, self.from } else .{ self.from, to };
+    }
+
+    fn columns(self: ScreenSelection, row: u16, buf: *const zui.Buffer, area: Rect) ?[2]u16 {
+        const from, const to = self.ordered() orelse return null;
+        if (row < from.y or row > to.y or row < area.y or row >= area.bottom()) return null;
+        var start = if (row == from.y) @max(from.x, area.x) else area.x;
+        var end = if (row == to.y) @min(to.x +| 1, area.right()) else area.right();
+        if (start >= end) return null;
+        if (start > area.x and buf.getCell(start, row).width == 0) start -= 1;
+        if (end < area.right() and buf.getCell(end, row).width == 0) end += 1;
+        var probe = start;
+        while (probe < end and std.mem.eql(u8, buf.getCell(probe, row).bytes(), " ")) probe += 1;
+        if (probe < end and isBorder(buf.getCell(probe, row).bytes())) {
+            start = probe;
+            while (start < end and (isBorder(buf.getCell(start, row).bytes()) or std.mem.eql(u8, buf.getCell(start, row).bytes(), " "))) start += 1;
+        }
+        while (end > start and (std.mem.eql(u8, buf.getCell(end - 1, row).bytes(), " ") or isBorder(buf.getCell(end - 1, row).bytes()))) end -= 1;
+        return .{ start, @max(start, end) };
+    }
+
+    fn isBorder(bytes: []const u8) bool {
+        for ([_][]const u8{ "╭", "╮", "╰", "╯", "│", "─", "❯" }) |sign| {
+            if (std.mem.eql(u8, bytes, sign)) return true;
+        }
+        return false;
+    }
+};
+
+const CodeBlock = struct {
+    start_row: usize,
+    end_row: usize,
+    raw: []const u8,
+};
+
+const HoverTarget = struct {
+    button: Rect,
+    label: []const u8,
+    text: []const u8,
+    notice: []const u8,
 };
 
 /// Rows on the screen that a click chooses from, as they were last drawn.
@@ -179,7 +234,7 @@ const slash_commands = [_]SlashCommand{
     .{ .name = "/context", .about = "Set the size of the context for this model, such as 64k" },
     .{ .name = "/settings", .about = "Choose the provider and set API keys" },
     .{ .name = "/think", .about = "Turn thinking on or off" },
-    .{ .name = "/mcp", .about = "Start and stop MCP servers" },
+    .{ .name = "/mcp", .about = "Start, stop and disable MCP servers" },
     .{ .name = "/init", .about = "Write an AGENTS.md that describes this project" },
     .{ .name = "/copy", .about = "Copy the last answer" },
     .{ .name = "/exit", .about = "Quit" },
@@ -247,8 +302,11 @@ pub const App = struct {
     picker: ?Picker = null,
     /// First visible row, or null to follow the end.
     scroll: ?usize = null,
+    screen_area: Rect = .{},
     transcript_area: Rect = .{},
     selection: ?Selection = null,
+    screen_selection: ?ScreenSelection = null,
+    hover: ?zui.Position = null,
     choices: Choices = .{},
     /// What was copied last. The terminal reads it after `update`.
     copied: std.ArrayList(u8) = .empty,
@@ -286,6 +344,10 @@ pub const App = struct {
     /// A question that appears while the user types ignores the keys until
     /// they pause for this long. They were not meant as its answer.
     guard_ms: i64 = 500,
+    /// Last terminal tab title sent, so it is written only when it changes.
+    title_buf: [264]u8 = undefined,
+    title_len: usize = 0,
+    title_written: bool = false,
 
     const Question = struct {
         request: []const u8,
@@ -341,6 +403,7 @@ pub const App = struct {
     }
 
     pub fn deinit(self: *App) void {
+        self.clearTitle();
         if (self.isBusy()) {
             if (self.phase == .replying) self.receive(self.phase.replying) catch {};
             self.closeCalls("Interrupted by the user. It may have been done in part.") catch {};
@@ -404,6 +467,7 @@ pub const App = struct {
     }
 
     fn handleMouse(self: *App, mouse: zui.MouseEvent) !Cmd {
+        if (self.hover != null or mouse.action == .move) self.hover = mouse.position();
         const area = self.transcript_area;
         const last = self.total_rows -| area.height;
         if (self.selection) |*selection| if (selection.dragging) {
@@ -419,19 +483,57 @@ pub const App = struct {
                 const from, const clicked = .{ selection.from, selection.to == null and !selection.unmarks };
                 if (selection.to == null) self.selection = null;
                 if (mouse.action == .release) {
-                    if (clicked) self.toggleAt(from.row);
+                    if (clicked) {
+                        if (try self.copyHoveredButton(mouse.position())) |cmd| return cmd;
+                        self.toggleAt(from.row);
+                    }
+                    return .none;
+                }
+            }
+        };
+        if (self.screen_selection) |*selection| if (selection.dragging) {
+            if (mouse.isLeft(.drag)) {
+                const to = mouse.position();
+                if (selection.to != null or !std.meta.eql(to, selection.from)) selection.to = to;
+                return .none;
+            }
+            if (mouse.button != .none) {
+                selection.dragging = false;
+                const clicked = selection.to == null and !selection.unmarks;
+                if (selection.to == null) self.screen_selection = null;
+                if (mouse.action == .release) {
+                    if (clicked) {
+                        if (try self.copyHoveredButton(mouse.position())) |cmd| return cmd;
+                        if (self.choiceAt(mouse)) |i| return self.choose(i);
+                    }
                     return .none;
                 }
             }
         };
         if (mouse.action == .press) self.quit_armed_ms = null;
         if (mouse.button == .right and mouse.action == .press) return self.handleRightClick(mouse);
+        if (mouse.action == .move) {
+            if (self.choiceAt(mouse)) |i| switch (self.choices.of) {
+                .none => {},
+                .approval => if (i < self.approvalAnswers().len) {
+                    self.phase.approving.option = i;
+                },
+                .picker => if (i < self.pickerRows() and i != self.picked) {
+                    self.picked = i;
+                    self.forgetting = null;
+                },
+                .commands => {
+                    var matching: [slash_commands.len]SlashCommand = undefined;
+                    if (i < self.matchingCommands(&matching).len) self.picked = i;
+                },
+            };
+            return .none;
+        }
         if (self.picker != null and self.choiceAt(mouse) != null) if (mouse.scrolled(self.picked, self.pickerRows() -| 1)) |to| {
             self.picked = to;
             self.forgetting = null;
             return .none;
         };
-        if (mouse.isLeft(.press)) if (self.choiceAt(mouse)) |i| return self.choose(i);
         const has_input = self.phase != .approving and self.picker == null;
         // A question may take its place before the button is released.
         if (!has_input) self.input.dragging = false;
@@ -446,19 +548,28 @@ pub const App = struct {
                 self.scroll = null;
                 return .none;
             }
-            const marked = if (self.selection) |selection| selection.to != null else false;
+            const marked = (if (self.selection) |selection| selection.to != null else false) or (if (self.screen_selection) |selection| selection.to != null else false);
             const unmarks = marked or self.input.selected().len > 0;
             self.input.anchor = null;
+            self.screen_selection = null;
             self.selection = .{ .from = self.pointAt(mouse), .unmarks = unmarks };
-        } else if (has_input) {
-            if (mouse.action == .press) self.selection = null;
+        } else if (has_input and (self.input.dragging or (mouse.row + 1 >= self.input_area.y and mouse.row <= self.input_area.bottom()))) {
+            if (mouse.action == .press) {
+                self.selection = null;
+                self.screen_selection = null;
+            }
             _ = self.input.handleMouse(mouse, self.input_area);
+        } else if (mouse.isLeft(.press)) {
+            const unmarks = if (self.screen_selection) |selection| selection.to != null else false;
+            self.selection = null;
+            self.input.anchor = null;
+            self.screen_selection = .{ .from = mouse.position(), .unmarks = unmarks };
         }
         return .none;
     }
 
-    /// Copies what is marked. With nothing marked it copies the message below
-    /// the mouse, or pastes into the input.
+    /// Copies what is marked. With nothing marked it copies what is below the
+    /// mouse, or pastes into the input.
     fn handleRightClick(self: *App, mouse: zui.MouseEvent) !Cmd {
         const marked = try self.copyMarked();
         self.input.anchor = null;
@@ -466,19 +577,23 @@ pub const App = struct {
         if (marked) |cmd| return cmd;
         const area = self.transcript_area;
         if (mouse.row >= area.y and mouse.row < area.bottom()) {
-            const at = self.entryAt(self.pointAt(mouse).row) orelse return .none;
-            const entry = self.chat.entries.items[at.entry];
-            const text = std.mem.trim(u8, entry.shown orelse entry.text.items, " \n");
-            if (text.len > 0) return self.copy(text, if (entry.kind == .tool) "Copied the result" else "Copied the message");
-            const rest = if (entry.kind != .tool) std.mem.trim(u8, entry.thinking.items, " \n") else if (entry.diff.len > 0) entry.diff else entry.subject;
-            if (rest.len > 0) return self.copy(rest, "Copied");
-        } else if (self.phase == .approving) {
-            return .none;
-        } else if (self.entering != null) {
+            const row = self.pointAt(mouse).row;
+            const at = self.entryAt(row) orelse return .none;
+            const entry = &self.chat.entries.items[at.entry];
+            if (entry.kind == .assistant) {
+                if (codeBlockAt(entry, at.first, area.width, self.transcriptOptions(), row)) |block|
+                    return self.copy(block.raw, "Copied the code");
+            }
+            if (entryCopyText(entry.*)) |item| return self.copy(item.text, item.notice);
+        } else if (self.entering != null and mouse.row <= self.input_area.y) {
             try self.pasteKeyFromClipboard();
-        } else if (self.picker == null and mouse.row + 1 >= self.input_area.y and mouse.row <= self.input_area.bottom()) {
+        } else if (self.phase != .approving and self.picker == null and mouse.row + 1 >= self.input_area.y and mouse.row <= self.input_area.bottom()) {
             // The border counts too.
             try self.pasteClipboard();
+        } else {
+            var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+            defer scratch.deinit();
+            if (try self.screenCopyText(scratch.allocator(), mouse)) |item| return self.copy(item.text, item.notice);
         }
         return .none;
     }
@@ -533,6 +648,7 @@ pub const App = struct {
     /// The same as going to the choice with the arrows and pressing enter.
     fn choose(self: *App, i: usize) !Cmd {
         self.selection = null;
+        self.screen_selection = null;
         switch (self.choices.of) {
             .none => {},
             // Like the key, it does not count right after the question came.
@@ -590,7 +706,12 @@ pub const App = struct {
         self.quit_armed_ms = null;
         if (action == .copy) return self.copySomething();
         self.selection = null;
-        if (action == .@"suspend") return .pause;
+        self.screen_selection = null;
+        self.hover = null;
+        if (action == .@"suspend") {
+            self.clearTitle();
+            return .pause;
+        }
         if (action == .expand) {
             self.expanded = !self.expanded;
             for (self.chat.entries.items) |*entry| entry.flipped = false;
@@ -762,13 +883,20 @@ pub const App = struct {
         return .{ .copy = self.copied.items };
     }
 
-    /// Copies what is marked in the transcript or in the input, if anything.
+    /// Copies what is marked on the screen or in the input, if anything.
     fn copyMarked(self: *App) !?Cmd {
         if (self.selection) |selection| {
             self.selection = null;
             var scratch: std.heap.ArenaAllocator = .init(self.gpa);
             defer scratch.deinit();
             const text = try self.markedText(scratch.allocator(), selection);
+            if (text.len > 0) return try self.copy(text, "Copied");
+        }
+        if (self.screen_selection) |selection| {
+            self.screen_selection = null;
+            var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+            defer scratch.deinit();
+            const text = try self.markedScreenText(scratch.allocator(), selection);
             if (text.len > 0) return try self.copy(text, "Copied");
         }
         const marked = self.input.selected();
@@ -936,6 +1064,239 @@ pub const App = struct {
         return std.mem.indexOfNone(u8, text, " ") orelse text.len;
     }
 
+    const CopyItem = struct { text: []const u8, notice: []const u8 };
+
+    fn markedScreenText(self: *App, arena: Allocator, selection: ScreenSelection) ![]const u8 {
+        const from, const to = selection.ordered() orelse return "";
+        if (self.screen_area.isEmpty()) return "";
+        var buf: zui.Buffer = try .init(arena, self.screen_area);
+        _ = self.drawScreen(self.screen_area, &buf);
+        const Line = struct { text: []const u8, start: usize };
+        var lines: std.ArrayList(Line) = .empty;
+        var indent: usize = std.math.maxInt(usize);
+        const end = @min(@as(usize, to.y) + 1, self.screen_area.bottom());
+        for (from.y..end) |row_usize| {
+            const row: u16 = @intCast(row_usize);
+            const start, const stop = selection.columns(row, &buf, self.screen_area) orelse continue;
+            var text: std.ArrayList(u8) = .empty;
+            for (start..stop) |x| try text.appendSlice(arena, buf.getCell(@intCast(x), row).bytes());
+            try lines.append(arena, .{ .text = text.items, .start = start });
+            if (text.items.len == 0) continue;
+            const cut = for (self.screen_area.x..start) |x| {
+                const cell = buf.getCell(@intCast(x), row).bytes();
+                if (!std.mem.eql(u8, cell, " ") and !ScreenSelection.isBorder(cell)) break true;
+            } else false;
+            if (!cut) indent = @min(indent, start + blanks(text.items));
+        }
+        var out: std.ArrayList(u8) = .empty;
+        for (lines.items, 0..) |line, i| {
+            if (i > 0) try out.append(arena, '\n');
+            try out.appendSlice(arena, line.text[@min(blanks(line.text), indent -| line.start)..]);
+        }
+        return std.mem.trim(u8, out.items, "\n");
+    }
+
+    fn screenCopyText(self: *App, arena: Allocator, mouse: zui.MouseEvent) !?CopyItem {
+        if (!self.screen_area.isEmpty() and self.screen_area.contains(mouse.position())) {
+            var buf: zui.Buffer = try .init(arena, self.screen_area);
+            _ = self.drawScreen(self.screen_area, &buf);
+            if (try tokenAtScreen(arena, &buf, self.screen_area, mouse.col, mouse.row)) |token| {
+                if (isPathOrUrl(token)) return .{ .text = token, .notice = "Copied" };
+            }
+            if (self.choiceAt(mouse)) |i| switch (self.choices.of) {
+                .none, .approval => {},
+                .picker => |picker| if (i < self.pickerRows()) switch (picker) {
+                    .model => return .{ .text = self.modelAt(i).?.name, .notice = "Copied" },
+                    .conversation => return .{ .text = self.conversations[i].title, .notice = "Copied" },
+                    .server => {
+                        const slot = self.slots[i];
+                        if (slot.failure.len > 0) return .{
+                            .text = try std.fmt.allocPrint(arena, "{s}: {s}", .{ slot.config.name, slot.failure }),
+                            .notice = "Copied",
+                        };
+                        return .{ .text = try slot.config.commandLine(arena), .notice = "Copied the command" };
+                    },
+                    .provider => {},
+                },
+                .commands => {
+                    var matching: [slash_commands.len]SlashCommand = undefined;
+                    const commands = self.matchingCommands(&matching);
+                    if (i < commands.len) return .{ .text = commands[i].name, .notice = "Copied" };
+                },
+            };
+            const whole_row: ScreenSelection = .{
+                .from = .{ .x = self.screen_area.x, .y = mouse.row },
+                .to = .{ .x = self.screen_area.right() - 1, .y = mouse.row },
+            };
+            if (whole_row.columns(mouse.row, &buf, self.screen_area)) |cols| {
+                var text: std.ArrayList(u8) = .empty;
+                for (cols[0]..cols[1]) |x| try text.appendSlice(arena, buf.getCell(@intCast(x), mouse.row).bytes());
+                const trimmed = std.mem.trim(u8, text.items, " ");
+                if (trimmed.len > 0) return .{ .text = trimmed, .notice = "Copied" };
+            }
+        }
+        return null;
+    }
+
+    fn tokenAtScreen(arena: Allocator, buf: *const zui.Buffer, area: Rect, col: u16, row: u16) !?[]const u8 {
+        var at = col;
+        if (at > area.x and buf.getCell(at, row).width == 0) at -= 1;
+        const isStop = struct {
+            fn isStop(bytes: []const u8) bool {
+                return bytes.len == 0 or std.mem.eql(u8, bytes, " ") or ScreenSelection.isBorder(bytes);
+            }
+        }.isStop;
+        if (isStop(buf.getCell(at, row).bytes())) return null;
+        var start = at;
+        while (start > area.x) {
+            const prev = start - 1;
+            if (buf.getCell(prev, row).width != 0 and isStop(buf.getCell(prev, row).bytes())) break;
+            start = prev;
+        }
+        var end = at + 1;
+        while (end < area.right()) {
+            if (buf.getCell(end, row).width != 0 and isStop(buf.getCell(end, row).bytes())) break;
+            end += 1;
+        }
+        var out: std.ArrayList(u8) = .empty;
+        for (start..end) |x| try out.appendSlice(arena, buf.getCell(@intCast(x), row).bytes());
+        const word = std.mem.trimEnd(u8, out.items, ".,;:!?)");
+        return if (word.len > 0) word else null;
+    }
+
+    fn isPathOrUrl(word: []const u8) bool {
+        if (std.mem.startsWith(u8, word, "https://") or std.mem.startsWith(u8, word, "http://")) return true;
+        if (std.mem.startsWith(u8, word, "~/") or std.mem.startsWith(u8, word, "./")) return true;
+        return word.len > 1 and word[0] == '/' and std.mem.indexOfAny(u8, word[1..], "/.") != null;
+    }
+
+    fn entryCopyText(entry: Entry) ?CopyItem {
+        const text = std.mem.trim(u8, entry.shown orelse entry.text.items, " \n");
+        if (text.len > 0) return .{
+            .text = text,
+            .notice = if (entry.kind == .tool) "Copied the result" else "Copied the message",
+        };
+        const rest = if (entry.kind != .tool) std.mem.trim(u8, entry.thinking.items, " \n") else if (entry.diff.len > 0) entry.diff else entry.subject;
+        return if (rest.len > 0) .{ .text = rest, .notice = "Copied" } else null;
+    }
+
+    fn codeBlockAt(entry: *Entry, entry_first: usize, area_width: u16, options: transcript.Options, row: usize) ?CodeBlock {
+        if (entry.kind != .assistant) return null;
+        const text = std.mem.trim(u8, entry.text.items, " \n");
+        if (text.len == 0) return null;
+        const entry_rows = transcript.measure(entry, area_width, options);
+        const md_width = @max(area_width -| 2, 1);
+        const total_md_rows = (zui.Markdown{ .content = text }).lineCount(md_width);
+        if (total_md_rows == 0 or entry_rows <= total_md_rows) return null;
+        const md_first = entry_first + entry_rows - 1 - total_md_rows;
+        if (row < md_first or row >= md_first + total_md_rows) return null;
+
+        var pos: usize = 0;
+        while (pos < text.len) {
+            const line_end = std.mem.indexOfScalarPos(u8, text, pos, '\n') orelse text.len;
+            const line = std.mem.trimEnd(u8, text[pos..line_end], "\r");
+            const next_pos = if (line_end < text.len) line_end + 1 else text.len;
+            const spaces = @min(blanks(line), 3);
+            const rest = line[spaces..];
+            if (rest.len >= 3 and (rest[0] == '`' or rest[0] == '~')) {
+                const ch = rest[0];
+                var fence_len: usize = 0;
+                while (fence_len < rest.len and rest[fence_len] == ch) fence_len += 1;
+                if (ch != '`' or std.mem.indexOfScalar(u8, rest[fence_len..], '`') == null) {
+                    const fence_start = pos;
+                    const code_start = next_pos;
+                    var scan = next_pos;
+                    var code_end = text.len;
+                    var fence_end = text.len;
+                    while (scan < text.len) {
+                        const close_line_end = std.mem.indexOfScalarPos(u8, text, scan, '\n') orelse text.len;
+                        const close_line = std.mem.trimEnd(u8, text[scan..close_line_end], "\r");
+                        const close_spaces = @min(blanks(close_line), 3);
+                        const close_rest = close_line[close_spaces..];
+                        var close_len: usize = 0;
+                        while (close_len < close_rest.len and close_rest[close_len] == ch) close_len += 1;
+                        if (close_len >= fence_len and std.mem.trim(u8, close_rest[close_len..], " \t").len == 0) {
+                            code_end = scan;
+                            fence_end = close_line_end;
+                            pos = if (close_line_end < text.len) close_line_end + 1 else text.len;
+                            break;
+                        }
+                        scan = if (close_line_end < text.len) close_line_end + 1 else text.len;
+                    } else pos = text.len;
+
+                    const raw = std.mem.trimEnd(u8, text[code_start..code_end], "\r\n");
+                    if (raw.len > 0) {
+                        const end_rows = (zui.Markdown{ .content = text[0..fence_end] }).lineCount(md_width);
+                        const block_rows = (zui.Markdown{ .content = text[fence_start..fence_end] }).lineCount(md_width);
+                        const end_row = md_first + end_rows;
+                        const start_row = end_row -| block_rows;
+                        if (row >= start_row and row < end_row) return .{
+                            .start_row = start_row,
+                            .end_row = end_row,
+                            .raw = raw,
+                        };
+                    }
+                    continue;
+                }
+            }
+            pos = next_pos;
+        }
+        return null;
+    }
+
+    fn hoverTarget(self: *App, arena: Allocator) ?HoverTarget {
+        const hover = self.hover orelse return null;
+        if (self.selection) |sel| if (sel.to != null) return null;
+        if (self.screen_selection) |sel| if (sel.to != null) return null;
+        if (self.input.dragging or self.input.selected().len > 0) return null;
+
+        const area = self.transcript_area;
+        if (!area.isEmpty() and area.contains(hover)) {
+            const top = self.scroll orelse self.total_rows -| area.height;
+            const row = top + (hover.y - area.y);
+            if (row >= self.total_rows) return null;
+            const at = self.entryAt(row) orelse return null;
+            const entry = &self.chat.entries.items[at.entry];
+            const first_row, const label, const item: CopyItem = if (codeBlockAt(entry, at.first, area.width, self.transcriptOptions(), row)) |block|
+                .{ block.start_row, " copy code ", CopyItem{ .text = block.raw, .notice = "Copied the code" } }
+            else if (entryCopyText(entry.*)) |copy_item|
+                .{ at.first, " copy ", copy_item }
+            else
+                return null;
+            const shown_row = @max(first_row, top);
+            if (shown_row >= top + area.height) return null;
+            const y = area.y + @as(u16, @intCast(shown_row - top));
+            const width = zui.text.width(label);
+            const right = if (self.scroll != null and y == area.bottom() - 1) area.right() -| (zui.text.width(more_below) + 1) else area.right();
+            if (right -| area.x <= width + 4) return null;
+            return .{ .button = .init(right - width, y, width, 1), .label = label, .text = item.text, .notice = item.notice };
+        }
+
+        if (self.choices.of == .picker and self.picker == .server and self.choices.area.contains(hover)) {
+            const i = self.choices.first + (hover.y - self.choices.area.y);
+            if (i >= self.slots.len) return null;
+            const slot = self.slots[i];
+            const label, const item: CopyItem = if (slot.failure.len > 0 and slot.log.len > 0 and std.mem.indexOf(u8, slot.failure, slot.log) != null)
+                .{ " copy log ", CopyItem{ .text = slot.log, .notice = "Copied the log path" } }
+            else if (slot.failure.len > 0)
+                .{ " copy ", CopyItem{ .text = slot.failure, .notice = "Copied" } }
+            else
+                .{ " copy ", CopyItem{ .text = slot.config.commandLine(arena) catch return null, .notice = "Copied the command" } };
+            const width = zui.text.width(label);
+            if (self.choices.area.width <= width + 10) return null;
+            return .{ .button = .init(self.choices.area.right() - width, hover.y, width, 1), .label = label, .text = item.text, .notice = item.notice };
+        }
+        return null;
+    }
+
+    fn copyHoveredButton(self: *App, pos: zui.Position) !?Cmd {
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
+        const target = self.hoverTarget(scratch.allocator()) orelse return null;
+        if (!target.button.contains(pos)) return null;
+        return try self.copy(target.text, target.notice);
+    }
+
     // --- Commands ---
 
     fn matchingCommands(self: *const App, out: []SlashCommand) []SlashCommand {
@@ -985,6 +1346,7 @@ pub const App = struct {
             self.bytes_since = 0;
             self.scroll = null;
             self.selection = null;
+            self.screen_selection = null;
         } else if (is(command, "/compact")) {
             if (self.provider == .claude_code) try self.say(.note, "Claude Code makes room by itself.", .{}) else if (self.chat.hasContext()) try self.compact(false) else try self.say(.note, "There is nothing to summarize yet.", .{});
         } else if (is(command, "/model")) {
@@ -1007,7 +1369,7 @@ pub const App = struct {
             self.picked = 0;
         } else if (is(command, "/mcp")) {
             if (self.slots.len == 0) return self.sayNone("There are no MCP servers. They go in .mcp.json in the project, or in ~/.config/agent-tui/mcp.json.");
-            try self.showUntrusted();
+            try self.showUntrusted(true);
             self.picker = .server;
             self.picked = 0;
         } else if (is(command, "/think")) {
@@ -1106,6 +1468,7 @@ pub const App = struct {
         self.unsaved = false;
         self.scroll = null;
         self.selection = null;
+        self.screen_selection = null;
         const arena = self.arena.allocator();
         self.conversation = try arena.dupe(u8, id);
         for (self.chat.entries.items) |entry| if (entry.kind == .user) {
@@ -1141,18 +1504,19 @@ pub const App = struct {
             .config = config,
             .log = if (self.config.state.len > 0) try std.fmt.allocPrint(arena, "{s}/logs/{s}.log", .{ self.config.state, config.name }) else "",
             .trusted = mcp.isTrusted(arena, self.io, self.config.state, self.config.root, config),
+            .disabled = mcp.isDisabled(arena, self.io, self.config.state, self.config.root, config),
         };
-        for (self.slots) |*slot| if (slot.trusted) try self.startServer(slot);
-        try self.showUntrusted();
+        for (self.slots) |*slot| if (slot.trusted and !slot.disabled) try self.startServer(slot);
+        try self.showUntrusted(false);
     }
 
     /// Says what the servers of the project would run.
-    fn showUntrusted(self: *App) !void {
+    fn showUntrusted(self: *App, include_disabled: bool) !void {
         var scratch: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch.deinit();
         const arena = scratch.allocator();
         var out: std.ArrayList(u8) = .empty;
-        for (self.slots) |slot| if (!slot.trusted) try out.print(arena, "\n{s}: {s}", .{ slot.config.name, try slot.config.commandLine(arena) });
+        for (self.slots) |slot| if (!slot.trusted and (include_disabled or !slot.disabled)) try out.print(arena, "\n{s}: {s}", .{ slot.config.name, try slot.config.commandLine(arena) });
         if (out.items.len > 0) try self.say(.note, "The .mcp.json of this project has servers that you have not allowed yet. Start them in /mcp if you trust these commands:{s}", .{out.items});
     }
 
@@ -1161,10 +1525,21 @@ pub const App = struct {
         slot.server = try .start(self.gpa, self.io, slot.config, .{ .root = self.config.root, .environ = self.config.environ, .log = slot.log });
     }
 
+    fn saveServerDisabled(self: *App, slot: *const Slot) !void {
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
+        mcp.setDisabled(scratch.allocator(), self.io, self.config.state, self.config.root, slot.config, slot.disabled) catch |err|
+            try self.say(.failure, "Cannot remember whether {s} is disabled ({t}).", .{ slot.config.name, err });
+    }
+
     fn toggleServer(self: *App, slot: *Slot) !void {
         if (slot.server) |server| {
             slot.server = null;
             return server.destroy();
+        }
+        if (slot.disabled) {
+            slot.disabled = false;
+            try self.saveServerDisabled(slot);
         }
         if (!slot.trusted) {
             slot.trusted = true;
@@ -1174,6 +1549,19 @@ pub const App = struct {
                 try self.say(.failure, "Cannot remember that {s} is allowed ({t}).", .{ slot.config.name, err });
         }
         try self.startServer(slot);
+    }
+
+    fn toggleServerDisabled(self: *App, slot: *Slot) !void {
+        slot.disabled = !slot.disabled;
+        if (slot.disabled) {
+            slot.failure = "";
+            if (slot.server) |server| {
+                slot.server = null;
+                server.destroy();
+            }
+        }
+        try self.saveServerDisabled(slot);
+        if (!slot.disabled and slot.trusted) try self.startServer(slot);
     }
 
     /// Clears away the servers that failed.
@@ -1547,6 +1935,8 @@ pub const App = struct {
             self.forgetting = null;
         } else if (picker == .provider) {
             return self.handleProviderKey(@enumFromInt(self.picked), key);
+        } else if (picker == .server and (key.matches('d', .{}) or key.is(.delete))) {
+            return self.toggleServerDisabled(&self.slots[self.picked]);
         } else if (key.is(.enter)) {
             const picked = self.picked;
             // There may be more than one server to start.
@@ -2196,10 +2586,94 @@ pub const App = struct {
     // --- Drawing ---
 
     pub fn view(self: *App, frame: *zui.Frame) void {
+        self.updateTitle();
+        if (frame.area.width != self.screen_area.width or frame.area.height != self.screen_area.height) {
+            self.screen_selection = null;
+            self.hover = null;
+        }
+        self.screen_area = frame.area;
+        frame.setCursor(self.drawScreen(frame.area, frame.buffer));
+        if (self.screen_selection) |selection| if (selection.to != null) {
+            for (frame.area.y..frame.area.bottom()) |y_usize| {
+                const y: u16 = @intCast(y_usize);
+                const from, const to = selection.columns(y, frame.buffer, frame.area) orelse continue;
+                for (from..to) |x| frame.buffer.getCell(@intCast(x), y).style = self.theme.selection;
+            }
+            return;
+        };
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
+        if (self.hoverTarget(scratch.allocator())) |target| {
+            const on_button = target.button.contains(self.hover.?);
+            const style = if (on_button) self.theme.selection else self.theme.accent;
+            _ = frame.buffer.setString(target.button.x, target.button.y, target.label, target.button.width, style);
+        }
+    }
+
+    pub fn currentTitle(self: *const App) []const u8 {
+        return self.title_buf[0..self.title_len];
+    }
+
+    pub fn tabTitle(self: *const App, buf: []u8) []const u8 {
+        const folder = self.tabFolder();
+        const active = self.phase != .idle and self.phase != .approving;
+        var len: usize = 0;
+        if (active) {
+            const spinner = (zui.Spinner{ .counter = self.ticks }).currentFrame();
+            if (len + spinner.len + 1 <= buf.len) {
+                @memcpy(buf[len..][0..spinner.len], spinner);
+                len += spinner.len;
+                buf[len] = ' ';
+                len += 1;
+            }
+        }
+        // Keep control bytes out of the OSC sequence.
+        for (folder) |byte| {
+            if (byte < 0x20 or byte == 0x7f) continue;
+            if (len >= buf.len) break;
+            buf[len] = byte;
+            len += 1;
+        }
+        return buf[0..len];
+    }
+
+    fn tabFolder(self: *const App) []const u8 {
+        if (std.mem.eql(u8, self.config.folder, "~")) return "~";
+        const base = std.fs.path.basename(self.config.root);
+        if (base.len > 0) return base;
+        if (self.config.folder.len > 0) return self.config.folder;
+        return self.config.root;
+    }
+
+    fn updateTitle(self: *App) void {
+        var next_buf: [264]u8 = undefined;
+        const next = self.tabTitle(&next_buf);
+        if (std.mem.eql(u8, next, self.title_buf[0..self.title_len])) return;
+        @memcpy(self.title_buf[0..next.len], next);
+        self.title_len = next.len;
+        if (!self.config.terminal_title) return;
+        self.writeTitle(next);
+        self.title_written = true;
+    }
+
+    fn clearTitle(self: *App) void {
+        self.title_len = 0;
+        if (!self.title_written) return;
+        self.title_written = false;
+        self.writeTitle("");
+    }
+
+    fn writeTitle(self: *const App, title: []const u8) void {
+        var osc_buf: [272]u8 = undefined;
+        const osc = std.fmt.bufPrint(&osc_buf, "\x1b]0;{s}\x07", .{title}) catch return;
+        Io.File.stdout().writeStreamingAll(self.io, osc) catch {};
+    }
+
+    fn drawScreen(self: *App, frame_area: Rect, buf: *zui.Buffer) ?zui.Position {
         self.choices = .{};
-        const area = frame.area.inner(.{ .horizontal = 1 });
-        if (area.width < 10 or area.height < 6) return;
-        const buf = frame.buffer;
+        const area = frame_area.inner(.{ .horizontal = 1 });
+        if (area.width < 10 or area.height < 6) return null;
+        var cursor: ?zui.Position = null;
 
         const panel_rows: u16 = switch (self.phase) {
             .approving => @intCast(self.approvalAnswers().len + 3),
@@ -2217,7 +2691,7 @@ pub const App = struct {
         if (self.phase == .approving) {
             self.drawApproval(slots[2], buf);
         } else if (self.entering) |kind| {
-            self.drawEntering(kind, slots[2], frame);
+            cursor = self.drawEntering(kind, slots[2], buf);
         } else if (self.picker) |picker| {
             self.drawPicker(picker, slots[2], buf);
         } else {
@@ -2233,9 +2707,10 @@ pub const App = struct {
             self.input_area = .init(inner.x + 2, inner.y, inner.width -| 2, inner.height);
             self.input.fit(self.input_area);
             self.input.render(self.input_area, buf);
-            frame.setCursor(self.input.cursorPosition(self.input_area));
+            cursor = self.input.cursorPosition(self.input_area);
         }
         self.drawFooter(slots[3], buf);
+        return cursor;
     }
 
     /// Rows that the whole text takes, up to `max`. `input` is a copy.
@@ -2415,8 +2890,7 @@ pub const App = struct {
         }
     }
 
-    fn drawEntering(self: *App, kind: provider.Kind, area: Rect, frame: *zui.Frame) void {
-        const buf = frame.buffer;
+    fn drawEntering(self: *App, kind: provider.Kind, area: Rect, buf: *zui.Buffer) ?zui.Position {
         var scratch: [64]u8 = undefined;
         const block: zui.Block = .{
             .borders = .rounded,
@@ -2426,21 +2900,23 @@ pub const App = struct {
         };
         block.render(area, buf);
         const inner = block.innerArea(area);
-        if (inner.isEmpty()) return;
+        if (inner.isEmpty()) return null;
         _ = buf.setString(inner.x, inner.y, ">", 1, self.theme.accent);
         const field: Rect = .init(inner.x + 2, inner.y, inner.width -| 2, 1);
+        self.input_area = field;
         self.key_input.render(field, buf);
-        frame.setCursor(self.key_input.cursorPosition(field));
-        if (inner.height < 2) return;
+        const cursor = self.key_input.cursorPosition(field);
+        if (inner.height < 2) return cursor;
         if (self.isConnecting()) {
             _ = buf.setString(inner.x, inner.y + 1, "Checking the key…", inner.width, self.theme.accent);
-            return;
+            return cursor;
         }
         const x = buf.setString(inner.x, inner.y + 1, "Get one at ", inner.width, self.theme.muted);
         _ = buf.setString(x, inner.y + 1, kind.keyPage(), inner.right() -| x, .default);
-        if (inner.height < 3) return;
+        if (inner.height < 3) return cursor;
         const where = if (self.config.settings_file.len > 0) "It is kept in a file that only you can read." else "It is kept until you quit.";
         _ = buf.setString(inner.x, inner.y + 2, where, inner.width, self.theme.muted);
+        return cursor;
     }
 
     fn drawPicker(self: *App, picker: Picker, area: Rect, buf: *zui.Buffer) void {
@@ -2449,7 +2925,7 @@ pub const App = struct {
         const block: zui.Block = .{ .borders = .rounded, .style = self.theme.accent, .title = switch (picker) {
             .model => if (self.family) |family| std.fmt.bufPrint(&title, " {s} ", .{familyTitle(&name, family.name)}) catch " Model " else " Model ",
             .conversation => " Conversations ",
-            .server => " MCP servers, enter to start or stop ",
+            .server => " MCP servers, enter to start or stop, d to disable ",
             .provider => " Providers ",
         } };
         block.render(area, buf);
@@ -2501,7 +2977,7 @@ pub const App = struct {
                         .starting => .{ "starting…", self.theme.muted },
                         .ready => .{ std.fmt.bufPrint(&scratch, "✓ {d} {s}", .{ server.tools.len, if (server.tools.len == 1) "tool" else "tools" }) catch unreachable, self.theme.success },
                         .failed => .{ "failed", self.theme.danger },
-                    } else if (!slot.trusted) .{ "not allowed yet, see above for what it runs", self.theme.warning } else if (slot.failure.len > 0) .{ slot.failure, self.theme.danger } else .{ "off", self.theme.muted };
+                    } else if (slot.disabled) .{ "disabled", self.theme.muted } else if (!slot.trusted) .{ "not allowed yet, see above for what it runs", self.theme.warning } else if (slot.failure.len > 0) .{ slot.failure, self.theme.danger } else .{ "off", self.theme.muted };
                     _ = buf.setString(end, y, state, inner.right() -| end, color);
                 },
                 .provider => {
@@ -2551,13 +3027,20 @@ pub const App = struct {
         }.at;
         const line = row(area, 0).?;
         const muted = self.theme.muted;
+        const informed = self.notice.len > 0 and self.now() - self.notice_ms < 2000;
         if (self.phase == .approving or self.picker != null) {
+            if (informed) {
+                _ = buf.setString(line.x, line.y, self.notice, line.width, self.theme.success);
+                return;
+            }
             const hint = if (self.phase == .approving)
                 "↑↓ choose · enter confirm · esc cancel"
             else if (self.entering != null)
                 "enter check and save · esc back"
             else if (self.picker == .provider)
                 "↑↓ choose · enter use · e enter API key · d remove it · esc close"
+            else if (self.picker == .server)
+                "↑↓ choose · enter start or stop · d disable or enable · esc close"
             else if (self.picker == .model and self.family != null)
                 "↑↓ choose · enter confirm · esc back"
             else
@@ -2595,7 +3078,6 @@ pub const App = struct {
         const right_x = line.right() -| right_width;
         _ = buf.setString(@max(right_x, line.x), line.y, right, line.width, if (percent >= 70) self.theme.warning else muted);
         const armed = if (self.quit_armed_ms) |armed| self.now() - armed < 2000 else false;
-        const informed = self.notice.len > 0 and self.now() - self.notice_ms < 2000;
         var left_scratch: [96]u8 = undefined;
         const keys = &self.config.keys;
         const left = if (armed)
@@ -2632,7 +3114,8 @@ pub const App = struct {
             .{ .scroll_up, "", "scroll up, as does the wheel" },
             .{ .scroll_down, "", "scroll down" },
             .{ null, "click", "choose, or show and hide thoughts and results" },
-            .{ null, "right click", "copy what is marked or the message, or paste in the input" },
+            .{ null, "hover", "highlight choices, or copy a message or code block" },
+            .{ null, "right click", "copy what is marked or under the mouse, or paste in the input" },
             .{ null, "drag", "mark text. With shift, most terminals do it themselves" },
             .{ .copy, "", "copy what is marked, or the last answer" },
             .{ .paste, "", "paste" },

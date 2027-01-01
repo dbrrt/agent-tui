@@ -178,6 +178,7 @@ pub fn main(init: std.process.Init) !void {
         .keys = keys,
         .clipboard = try .detect(arena, env),
         .sandbox = sandbox,
+        .terminal_title = true,
     };
     for ([_][]const u8{ "AGENTS.md", "CLAUDE.md" }) |name| {
         const text = cwd.readFileAlloc(io, name, arena, .limited(1024 * 1024)) catch continue;
@@ -193,6 +194,7 @@ pub fn main(init: std.process.Init) !void {
         .allocator = init.gpa,
         .io = io,
         .mouse = true,
+        .mouse_motion = true,
         .paste = true,
         .kitty_keys = true,
         .colors = .detect(env),

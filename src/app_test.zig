@@ -649,6 +649,40 @@ test "servers of the project wait until they are allowed" {
     _ = try s.file("started");
 }
 
+test "disabling an MCP server is remembered" {
+    var s: Setup = undefined;
+    try s.initWith(&.{ tags, show, answer("Done."), tags, show, tags, show }, .{
+        .base = "",
+        .root = "",
+        .state = ".state",
+        .servers = &.{
+            .{ .name = "fake", .command = "sh", .args = &.{ "-c", mcp.fake_server } },
+            .{ .name = "quiet", .command = "sh", .args = &.{ "-c", "touch ran; exit 1" }, .disabled = true },
+        },
+    });
+    defer s.deinit();
+    try testing.expectError(error.FileNotFound, s.file("ran"));
+    try s.h.send("/mcp\r");
+    try s.waitVisible("fake  ✓ 3 tools");
+    try s.h.expectVisible("quiet  disabled");
+
+    try s.h.send("d");
+    try s.h.expectVisible("fake  disabled");
+    _ = s.h.press(.escape);
+    try s.say("go");
+    try testing.expect(std.mem.indexOf(u8, s.lastRequest(), "Says hello") == null);
+
+    try s.restart(false);
+    try s.h.send("/mcp\r");
+    try s.h.expectVisible("fake  disabled");
+    try s.h.send("d");
+    try s.waitVisible("fake  ✓ 3 tools");
+
+    try s.restart(false);
+    try s.h.send("/mcp\r");
+    try s.waitVisible("fake  ✓ 3 tools");
+}
+
 fn mouse(s: *Setup, action: zui.MouseEvent.Action, col: u16, row: u16) void {
     _ = s.h.sendMouse(.{ .col = col, .row = row, .button = .left, .action = action });
     s.h.render();
@@ -749,6 +783,103 @@ test "the right button copies and pastes" {
     try testing.expectEqualStrings("pasted", s.h.copied.items);
     rightClick(&s, 30, s.app.input_area.y);
     try testing.expectEqualStrings("pastedpasted", s.app.input.text());
+}
+
+fn moveMouse(s: *Setup, col: u16, row: u16) void {
+    _ = s.h.sendMouse(.{ .col = col, .row = row, .button = .none, .action = .move });
+    s.h.render();
+}
+
+fn colOf(s: *Setup, y: u16, text: []const u8) !u16 {
+    s.h.render();
+    const row = try zui.testing.rowText(s.arena.allocator(), &s.h.buffer, y);
+    const byte_index = std.mem.indexOf(u8, row, text) orelse return error.NotVisible;
+    return zui.text.width(row[0..byte_index]);
+}
+
+test "hovering highlights choices and copies messages and code blocks" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show, answer("Intro.\\n\\n```zig\\nconst x = 1;\\nconst y = 2;\\n```\\n\\nOutro.") });
+    defer s.deinit();
+
+    try s.h.send("/m");
+    const mcp_row = try rowOf(&s, "/mcp");
+    moveMouse(&s, 5, mcp_row);
+    try testing.expectEqual(@as(usize, 1), s.app.picked);
+    try s.h.send("\x03");
+
+    try s.say("go");
+    const intro = try rowOf(&s, "Intro.");
+    moveMouse(&s, 10, intro);
+    try s.h.expectVisible("copy");
+    const copy_col = try colOf(&s, intro, "copy");
+    moveMouse(&s, copy_col, intro);
+    click(&s, copy_col, intro);
+    try testing.expectEqualStrings("Intro.\n\n```zig\nconst x = 1;\nconst y = 2;\n```\n\nOutro.", s.h.copied.items);
+    try s.h.expectVisible("Copied the message");
+
+    const code = try rowOf(&s, "const x = 1;");
+    moveMouse(&s, 10, code);
+    try s.h.expectVisible("copy code");
+    const copy_code_col = try colOf(&s, code, "copy code");
+    moveMouse(&s, copy_code_col, code);
+    click(&s, copy_code_col, code);
+    try testing.expectEqualStrings("const x = 1;\nconst y = 2;", s.h.copied.items);
+    try s.h.expectVisible("Copied the code");
+
+    s.h.copied.clearRetainingCapacity();
+    rightClick(&s, 10, code + 1);
+    try testing.expectEqualStrings("const x = 1;\nconst y = 2;", s.h.copied.items);
+}
+
+test "copying from the MCP server list by hovering, right-clicking, or dragging" {
+    var s: Setup = undefined;
+    try s.initWith(&.{ tags, show }, .{
+        .base = "",
+        .root = "",
+        .state = ".state",
+        .servers = &.{
+            .{ .name = "rvrs", .command = "sh", .args = &.{ "-c", "exit 1" } },
+            .{ .name = "fake", .command = "sh", .args = &.{ "-c", mcp.fake_server } },
+        },
+    });
+    defer s.deinit();
+    _ = try s.h.resize(140, 30);
+    try s.waitVisible("The MCP server rvrs does not work.");
+    try s.h.send("/mcp\r");
+    try s.waitVisible("fake  ✓ 3 tools");
+
+    const rvrs_row = try rowOf(&s, "rvrs  It has stopped.");
+    const fake_row = try rowOf(&s, "fake  ✓ 3 tools");
+    moveMouse(&s, 10, fake_row);
+    try testing.expectEqual(@as(usize, 1), s.app.picked);
+
+    moveMouse(&s, 10, rvrs_row);
+    try testing.expectEqual(@as(usize, 0), s.app.picked);
+    try s.h.expectVisible("copy log");
+    const copy_log_col = try colOf(&s, rvrs_row, "copy log");
+    moveMouse(&s, copy_log_col, rvrs_row);
+    click(&s, copy_log_col, rvrs_row);
+    try testing.expectEqualStrings(s.app.slots[0].log, s.h.copied.items);
+    try testing.expect(s.app.picker == .server);
+    try s.h.expectVisible("Copied the log path");
+
+    s.h.copied.clearRetainingCapacity();
+    const path_col = try colOf(&s, rvrs_row, "/");
+    rightClick(&s, path_col + 2, rvrs_row);
+    try testing.expectEqualStrings(s.app.slots[0].log, s.h.copied.items);
+
+    const name_col = try colOf(&s, rvrs_row, "rvrs");
+    rightClick(&s, name_col, rvrs_row);
+    try expectContains(s.h.copied.items, "rvrs: It has stopped. Its log is ");
+
+    const stopped_col = try colOf(&s, rvrs_row, "It has stopped");
+    mouse(&s, .press, stopped_col, rvrs_row);
+    mouse(&s, .drag, stopped_col + 13, rvrs_row);
+    mouse(&s, .release, stopped_col + 13, rvrs_row);
+    try s.h.send("\x03");
+    try testing.expectEqualStrings("It has stopped", s.h.copied.items);
+    try testing.expect(s.app.picker == .server);
 }
 
 test "a click shows and hides the rest" {
@@ -1645,4 +1776,73 @@ test "each provider gets images in its own form" {
             \\{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},{"type":"text","text":"look"}]}
         },
     }) |case| try expectContains(try provider.write(case[0], scratch.allocator(), &chat, request), case[1]);
+}
+
+test "tab title shows the folder, and a spinner during activity" {
+    var s: Setup = undefined;
+    try s.init(&.{
+        tags,
+        show,
+        .{ .body = "{\"message\":{\"content\":\"Well\"},\"done\":false}\n", .hang = true },
+        calls("write_file", "{\"path\":\"a.txt\",\"content\":\"hi\"}"),
+        answer("Done."),
+    });
+    defer s.deinit();
+    const folder = std.fs.path.basename(s.app.config.root);
+    s.h.render();
+    try testing.expectEqualStrings(folder, s.app.currentTitle());
+
+    try s.h.send("go\r");
+    try s.waitVisible("● Well");
+    var expected: [264]u8 = undefined;
+    const before = s.app.ticks;
+    const frame1 = (zui.Spinner{ .counter = before }).currentFrame();
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{s} {s}", .{ frame1, folder }), s.app.currentTitle());
+
+    _ = s.h.tick();
+    s.h.render();
+    try testing.expectEqual(before + 1, s.app.ticks);
+    const frame2 = (zui.Spinner{ .counter = s.app.ticks }).currentFrame();
+    try testing.expect(!std.mem.eql(u8, frame1, frame2));
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{s} {s}", .{ frame2, folder }), s.app.currentTitle());
+
+    _ = s.h.press(.escape);
+    _ = s.h.tick();
+    s.h.render();
+    try testing.expectEqualStrings(folder, s.app.currentTitle());
+
+    try s.h.send("edit\r");
+    try s.settle();
+    try testing.expect(s.app.phase == .approving);
+    s.h.render();
+    try testing.expectEqualStrings(folder, s.app.currentTitle());
+}
+
+test "tab title handles home, root, and control bytes" {
+    var buf: [264]u8 = undefined;
+    var app: App = try .init(testing.allocator, testing.io, .{ .base = "http://127.0.0.1:1", .root = "/Users/alex", .folder = "~" });
+    defer app.deinit();
+    try testing.expectEqualStrings("~", app.tabTitle(&buf));
+
+    app.config.root = "/";
+    app.config.folder = "/";
+    try testing.expectEqualStrings("/", app.tabTitle(&buf));
+
+    app.config.root = "/tmp/bad\x07folder\x1bname";
+    app.config.folder = "/tmp/bad\x07folder\x1bname";
+    try testing.expectEqualStrings("badfoldername", app.tabTitle(&buf));
+}
+
+test "suspending clears the tab title until the next frame" {
+    var s: Setup = undefined;
+    try s.init(&.{ tags, show });
+    defer s.deinit();
+    const folder = std.fs.path.basename(s.app.config.root);
+    s.h.render();
+    try testing.expectEqualStrings(folder, s.app.currentTitle());
+    _ = s.h.pressWith(.{ .char = 'z' }, .{ .ctrl = true });
+    try testing.expectEqualStrings("", s.app.currentTitle());
+    _ = s.h.tick();
+    s.h.render();
+    try testing.expectEqualStrings(folder, s.app.currentTitle());
 }
